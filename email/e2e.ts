@@ -393,9 +393,10 @@ try {
   await sleep(400)
   const r19 = await call('send', { to: [BOB], subject: 'Quote', text: 'Here it is' })
   check('19a. sending straight out with no DKIM record: refused at once in plain words, no "sent"', r19.err && !r19.text.includes('sent to') && r19.text.includes('DNS records for example.com are published') && r19.text.includes('5dive email server status'), r19.text)
-  const annBefore = fsx.readdirSync(join(dir, 'maildir-ann', 'new')).length
   const r19b = await call('send', { to: [BOB, 'ann@example.com'], subject: 'Both', text: 'Hello both' })
-  check('19b. a colleague on this box still gets it; the outside address is named as NOT sent', r19b.err && r19b.text.includes('sent to ann@example.com, but NOT to ' + BOB) && fsx.readdirSync(join(dir, 'maildir-ann', 'new')).length === annBefore + 1, r19b.text)
+  // Ann's adapter may move the mail from new/ to cur/ at any moment: look in both.
+  const annGot19 = await until(() => ['new', 'cur'].some(f => { try { return fsx.readdirSync(join(dir, 'maildir-ann', f)).some((n: string) => /^Subject: Both\r?$/m.test(readOr(join(dir, 'maildir-ann', f, n)))) } catch { return false } }) || undefined, 5000)
+  check('19b. a colleague on this box still gets it; the outside address is named as NOT sent', r19b.err && r19b.text.includes('sent to ann@example.com, but NOT to ' + BOB) && !!annGot19, r19b.text)
   const dns = JSON.parse(readOr(dnsFile))
   dns['oa1._domainkey.example.com'] = [['v=DKIM1; k=rsa; ', `p=${createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).toString('base64')}`]]
   writeFileSync(dnsFile, JSON.stringify(dns))
