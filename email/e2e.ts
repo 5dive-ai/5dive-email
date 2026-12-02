@@ -41,7 +41,7 @@
 import { mkdtempSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { SMTPServer } from 'smtp-server'
 import nodemailer from 'nodemailer'
 import { simpleParser } from 'mailparser'
@@ -128,7 +128,7 @@ writeFileSync(join(dir, 'etc', 'server.json'), JSON.stringify({
   },
 }))
 const srv = Bun.spawn(['node', '--experimental-strip-types', '--no-warnings', join(import.meta.dir, 'mailserver.ts')], {
-  env: { ...process.env, OAMAIL_CONFIG: join(dir, 'etc', 'server.json'), OAMAIL_SPOOL: join(dir, 'spool'), OAMAIL_MX_PORT: String(MX), OAMAIL_MX_HOST: '127.0.0.1', OAMAIL_SUB_PORT: String(SUB), OAMAIL_DNS_FILE: dnsFile, OAMAIL_CLAMD: CLAMD, OAMAIL_RSPAMD: RSPAMD },
+  env: { ...process.env, OAMAIL_CONFIG: join(dir, 'etc', 'server.json'), OAMAIL_SPOOL: join(dir, 'spool'), OAMAIL_MX_PORT: String(MX), OAMAIL_MX_HOST: '127.0.0.1', OAMAIL_SUB_PORT: String(SUB), OAMAIL_DNS_FILE: dnsFile, OAMAIL_CLAMD: CLAMD, OAMAIL_RSPAMD: RSPAMD, OAMAIL_DKIM_RECHECK_MS: '300', FIVE_LOCAL_ONLY_FILE: join(dir, 'local-only') },
   stderr: 'pipe', stdout: 'ignore',
 })
 
@@ -384,6 +384,33 @@ try {
   let spooledStranger = false
   try { spooledStranger = fsx.readdirSync(join(disp, 'inbox')).some((f: string) => readOr(join(disp, 'inbox', f)).includes('stranger to the codex seat')) } catch {}
   check('18g. the door holds on Codex too: a stranger\'s first mail never reaches the spool', !spooledStranger && fsx.existsSync(join(annState, 'held-in')) && fsx.readdirSync(join(annState, 'held-in')).length >= 1)
+
+  // 19 (DIVE-9825): mail that cannot pass DMARC is refused AT SUBMISSION, so "sent" never shows.
+  const conf0 = JSON.parse(readOr(join(dir, 'etc', 'server.json')))
+  const writeConf = (c: any) => writeFileSync(join(dir, 'etc', 'server.json'), JSON.stringify(c))
+  const { relay: _r, ...direct } = conf0
+  writeConf(direct) // straight out, and oa1._domainkey.example.com is not in the DNS
+  await sleep(400)
+  const r19 = await call('send', { to: [BOB], subject: 'Quote', text: 'Here it is' })
+  check('19a. sending straight out with no DKIM record: refused at once in plain words, no "sent"', r19.err && !r19.text.includes('sent to') && r19.text.includes('DNS records for example.com are published') && r19.text.includes('5dive email server status'), r19.text)
+  const annBefore = fsx.readdirSync(join(dir, 'maildir-ann', 'new')).length
+  const r19b = await call('send', { to: [BOB, 'ann@example.com'], subject: 'Both', text: 'Hello both' })
+  check('19b. a colleague on this box still gets it; the outside address is named as NOT sent', r19b.err && r19b.text.includes('sent to ann@example.com, but NOT to ' + BOB) && fsx.readdirSync(join(dir, 'maildir-ann', 'new')).length === annBefore + 1, r19b.text)
+  const dns = JSON.parse(readOr(dnsFile))
+  dns['oa1._domainkey.example.com'] = [['v=DKIM1; k=rsa; ', `p=${createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).toString('base64')}`]]
+  writeFileSync(dnsFile, JSON.stringify(dns))
+  await sleep(400)
+  const r19c = await call('send', { to: [BOB], subject: 'Quote again', text: 'Here it is' })
+  check('19c. once the DKIM record carries this box\'s key, the same mail is taken', !r19c.err && r19c.text.startsWith('sent'), r19c.text)
+  // A box set up on one of 5dive's own domains (wavy-bloom.5dive.com): outside never, colleagues yes.
+  const ours = { ...conf0, domain: 'wavy-bloom.5dive.com' }
+  writeConf(ours)
+  const asBox = nodemailer.createTransport({ host: '127.0.0.1', port: SUB, secure: false, ignoreTLS: true, auth: { user: 'mike@wavy-bloom.5dive.com', pass: 'pw-mike' } })
+  let ours19 = ''
+  try { await asBox.sendMail({ from: 'mike@wavy-bloom.5dive.com', to: BOB, subject: 'x', text: 'x' }) } catch (e: any) { ours19 = String(e?.message ?? e) }
+  const toAnn = await asBox.sendMail({ from: 'mike@wavy-bloom.5dive.com', to: 'ann@wavy-bloom.5dive.com', subject: 'x', text: 'x' }).then(i => i.accepted.length, () => 0)
+  check("19d. on 5dive's own domain: an outside send is refused with a 550 that says why, even with a relay; a colleague still gets mail", /550/.test(ours19) && ours19.includes("wavy-bloom.5dive.com is 5dive's own domain") && toAnn === 1, `${ours19} | ${toAnn}`)
+  writeConf(conf0)
 } finally {
   adapter?.kill()
   await client.close().catch(() => {})

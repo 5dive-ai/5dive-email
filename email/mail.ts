@@ -103,6 +103,42 @@ export function normAddr(s: unknown): string | null {
 
 export const domainOf = (addr: string) => addr.slice(addr.lastIndexOf('@') + 1)
 
+// ── DIVE-9825: mail from a domain that cannot pass DMARC is refused ──────────
+// 5dive's own domains publish DMARC p=reject with no sp=, so it covers every
+// <box>.5dive.com: mail a box sends from one is rejected by Gmail and every big
+// provider. A box never sends as one of them (lodar, 2026-11-13: a client
+// agent's spam would sink 5dive's own sign-up and receipt mail).
+export const OUR_DOMAINS = ['5dive.com', '5dive.ai', '5dive.app']
+export const isOurDomain = (d: string) => {
+  const x = String(d ?? '').trim().toLowerCase().replace(/\.$/, '')
+  return OUR_DOMAINS.some(o => x === o || x.endsWith(`.${o}`))
+}
+export const ourDomainText = (d: string) =>
+  `${d} is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain.`
+export const dnsMissingText = (d: string) =>
+  `mail to outside addresses is refused until the DNS records for ${d} are published (they prove the mail is really from ${d}; without them Gmail and others reject it). Your IT adds them once: sudo 5dive email server status lists them. Mail to agents on this server still goes.`
+
+/** Does a <selector>._domainkey TXT answer (chunks per record) carry this public key (base64 DER SPKI)? */
+export function dkimTxtCarries(records: string[][], pubB64: string): boolean {
+  const want = pubB64.replace(/\s+/g, '')
+  if (!want) return false
+  return records.some(chunks => {
+    const txt = chunks.join('')
+    const p = txt.split(';').map(t => t.trim()).find(t => /^p\s*=/i.test(t))
+    return !!p && p.replace(/^p\s*=/i, '').replace(/\s+/g, '') === want
+  })
+}
+
+/** Why this box's own server must not send to outside addresses from `domain`, or null when it may.
+ *  `dkimNotNeeded`: a relay authenticates the mail (its own DKIM, or SPF), or the box is office-only
+ *  (mail stays on the office network, where no DMARC check stands between): only our domains are refused. */
+export function outsideSendBlock(o: { domain: string; dkimNotNeeded: boolean; dkimTxt: string[][] | null; pubB64: string | null }): string | null {
+  if (isOurDomain(o.domain)) return ourDomainText(o.domain)
+  if (o.dkimNotNeeded) return null
+  if (!o.pubB64 || !o.dkimTxt || !dkimTxtCarries(o.dkimTxt, o.pubB64)) return dnsMissingText(o.domain)
+  return null
+}
+
 // ── threads ──────────────────────────────────────────────────────────────────
 // A reply chain is ONE conversation: its chat_id is derived from the root
 // Message-ID (the first id in References, else In-Reply-To, else the mail's
