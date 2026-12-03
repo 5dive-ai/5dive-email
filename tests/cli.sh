@@ -317,13 +317,22 @@ echo "setup --5dive-app --if-needed: the nightly run and a new agent (DIVE-9924)
 cp "$W/etc/server.json" "$W/server.json.keep2"; cp "$CFG" "$W/cfg.keep2"
 jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.5dive.com", token_file:"/x"}' "$W/server.json.keep2" >"$W/etc/server.json"
 printf '#!/usr/bin/env bash\necho "$*" >>"%s"\nexit 0\n' "$W/ctl2.log" >"$W/systemctl2"; chmod +x "$W/systemctl2"
-: >"$W/ctl2.log"
+: >"$W/ctl2.log"; rm -f "$CFG"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
 [[ $RC == 0 && "$OUT" == *"Mail for great-flint.5dive.app is on. 1 agent(s) got an address now, 0 had one already."* && "$OUT" != *"Installing"* \
    && "$(jq -r .address "$CFG")" == "max@great-flint.5dive.app" ]] && ! grep -q '^restart' "$W/ctl2.log" \
   && ok "N7 mail already on for this name: only the agent with no address gets one; nothing reinstalled or restarted" || bad "N7 if-needed" "$RC $OUT $(cat "$W/ctl2.log")"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
 [[ $RC == 0 && "$OUT" == *"0 agent(s) got an address now, 1 had one already."* ]] && ok "N8 run again: nothing to do, said so" || bad "N8 again" "$RC $OUT"
+jq '.address = "max@example.com"' "$CFG" >"$W/c" && cat "$W/c" >"$CFG"
+CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" == *"0 agent(s) got an address now, 1 had one already."* && "$(jq -r .address "$CFG")" == "max@example.com" ]] \
+  && ok "N8b an agent on the firm's mailbox keeps it" || bad "N8b firm mailbox" "$RC $OUT"
+cp "$W/server.json.keep2" "$W/etc/server.json"
+CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" == *"mail is on example.com"*"left as it is"* && "$(jq -r .domain "$W/etc/server.json")" == example.com && "$OUT" != *"Installing"* ]] \
+  && ok "N8c the owner's own-domain mail server is never replaced" || bad "N8c own domain" "$RC $OUT"
+jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.5dive.com", token_file:"/x"}' "$W/server.json.keep2" >"$W/etc/server.json"
 printf '#!/usr/bin/env bash\n[[ "$1" == is-active ]] && exit 3\nexit 0\n' >"$W/systemctl3"; chmod +x "$W/systemctl3"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl3" cloud run server setup --5dive-app --if-needed
 [[ "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "N9 the mail server is not running: --if-needed does the whole setup" || bad "N9 not running" "$RC $OUT"

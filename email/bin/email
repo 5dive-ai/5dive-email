@@ -950,7 +950,8 @@ _app_give_addresses() {  # <domain> all|new
   local domain="$1" which="$2" ag n=0 have=0
   for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
     _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 || continue
-    if [[ "$which" == new ]] && [[ "$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null)" == "$ag@$domain" ]]; then
+    # `new`: an agent with any address keeps it (its own, or the firm's mailbox).
+    if [[ "$which" == new ]] && [[ -n "$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null)" ]]; then
       have=$((have + 1)); continue
     fi
     (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
@@ -1000,6 +1001,11 @@ _server_setup() {
     signer=$(jq -n --arg a "$api" --arg t "$CONNECTORD_ENV" '{api:$a, token_file:$t}')
     # --if-needed (the nightly update and a new agent run it): a mail server already
     # up for this name only gives the agents that have none their address.
+    # It never replaces mail the owner runs on a domain of their own.
+    if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] && ! jq -e '.signer' "$MAIL_ETC/server.json" >/dev/null 2>&1; then
+      echo "This server's mail is on $(jq -r '.domain // "a domain of your own"' "$MAIL_ETC/server.json"): left as it is."
+      return 0
+    fi
     if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] \
        && [[ "$(jq -r 'if .signer then .domain else "" end' "$MAIL_ETC/server.json" 2>/dev/null)" == "$domain" ]] \
        && "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null; then
