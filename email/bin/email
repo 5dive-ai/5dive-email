@@ -71,6 +71,10 @@ LOCAL_ONLY_ALLOW_FILE="${FIVE_LOCAL_ONLY_ALLOW_FILE:-$(dirname "$LOCAL_ONLY_FILE
 HOME_ROOT="${AGENT_HOME_ROOT:-/home}"
 MAIL_ETC="${EMAIL_MAIL_ETC:-/etc/5dive/mail}"
 MAIL_SPOOL="${EMAIL_MAIL_SPOOL:-/var/lib/5dive/mail}"
+# DIVE-9864: what a 5dive box knows about itself (its 5dive.app name, the API, its token).
+APP_NAME_FILE="${EMAIL_APP_NAME_FILE:-/etc/5dive/app-name}"
+API_BASE_FILE="${EMAIL_API_BASE_FILE:-/etc/5dive/api-base}"
+CONNECTORD_ENV="${EMAIL_CONNECTORD_ENV:-/etc/5dive/connectord.env}"
 MAIL_OPT="${EMAIL_MAIL_OPT:-/opt/5dive/oamail}"
 SYSTEMCTL="${EMAIL_SYSTEMCTL:-systemctl}"
 UNIT="5dive-mail"
@@ -578,6 +582,8 @@ _connect_self() {  # <agent> <name> <info>
     '.agents[$a] = {maildir:$m, uid:$u, gid:$g, pass_sha256:$h}' "$conf" >"$tmp" && install -m 600 "$tmp" "$conf"
   rm -f "$tmp"
   local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' "$(_cfg "$agent")" 2>/dev/null || echo '{}')
+  # DIVE-9864: on 5dive.app the agent's own count starts at 5dive's cap (20), never above it.
+  jq -e '.signer' "$conf" >/dev/null 2>&1 && keep=$(jq -c '.daily_cap = ([(.daily_cap // 20), 20] | min) | .approve_new = true' <<<"$keep")
   _install_cfg "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg m "$box" --arg pw "$pass" --argjson keep "$keep" '
     {address:$a, name:$n, mode:"local", maildir:$m,
      smtp:{host:"127.0.0.1", port:587, secure:false, user:$a, pass:$pw}} + $keep')"
@@ -854,10 +860,11 @@ _server_check() {
 }
 
 _server_setup() {
-  local domain="" rh="" rp=587 rl="" task="" preset="" a
+  local domain="" rh="" rp=587 rl="" task="" preset="" app=0 a
   for a in "$@"; do
     case "$a" in
       --domain=*) domain="${a#*=}"; domain="${domain,,}" ;;
+      --5dive-app) app=1 ;;
       --relay=*) preset="${a#*=}" ;;
       --relay-host=*) rh="${a#*=}" ;;
       --relay-port=*) rp="${a#*=}" ;;
@@ -867,6 +874,18 @@ _server_setup() {
     esac
   done
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email server setup --domain=<d>"
+  # DIVE-9864: every agent at <agent>@<this box's name>.5dive.app. 5dive signs
+  # and counts each outgoing mail (20 a day per agent, 100 per server), so the
+  # box makes no key and needs no DNS of its own.
+  local signer=null
+  if (( app )); then
+    [[ -z "$domain$rh$preset" ]] || fail "$E_USAGE" "--5dive-app takes no --domain or relay: the address is this server's own 5dive.app name"
+    domain=$(sed -n 's/^NAME=//p' "$APP_NAME_FILE" 2>/dev/null | head -1)
+    [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.5dive\.app$ ]] || fail "$E_NOT_FOUND" "this server has no 5dive.app name yet"
+    local api; api=$(grep -m1 -E '^https?://[^[:space:]]+$' "$API_BASE_FILE" 2>/dev/null || true)
+    [[ -n "$api" ]] && grep -q '^CONNECTORD_TOKEN=.' "$CONNECTORD_ENV" 2>/dev/null || fail "$E_NOT_FOUND" "this server is not linked to 5dive, so 5dive cannot sign its mail"
+    signer=$(jq -n --arg a "$api" --arg t "$CONNECTORD_ENV" '{api:$a, token_file:$t}')
+  fi
   [[ -r "$MAIL_ETC/server.json" && -z "$domain" ]] && domain=$(jq -r .domain "$MAIL_ETC/server.json")
   _domain_ok "$domain" || fail "$E_USAGE" "--domain=<a domain or subdomain your firm points at this box>, like ai.yourfirm.com"
   # A named preset fills in a relay. Direct, DKIM-signed sending stays the
@@ -884,7 +903,7 @@ _server_setup() {
   esac
   # No relay named: this box sends itself, so it has to be able to. Checked
   # before anything is installed, so a refusal leaves the box as it was.
-  if [[ -z "$rh" ]] && ! _offline; then
+  if [[ -z "$rh" ]] && (( ! app )) && ! _offline; then
     step "Checking this server can send mail (port 25 out)"
     local prc=0; _send_probe || prc=$?
     case "$prc" in
@@ -926,14 +945,14 @@ _server_setup() {
   install -d -m 700 "$MAIL_SPOOL/queue"
   _install_filters
   local key="$MAIL_ETC/dkim.key" sel="oa1"
-  if [[ ! -s "$key" ]]; then
+  if (( ! app )) && [[ ! -s "$key" ]]; then
     step "Making the DKIM signing key"
     (umask 077; openssl genrsa -out "$key" 2048 2>/dev/null) || fail "$E_VALIDATION" "openssl could not make the DKIM key"
   fi
   local tmp; tmp=$(mktemp)
   local agents='{}'; [[ -r "$MAIL_ETC/server.json" ]] && agents=$(jq -c '.agents // {}' "$MAIL_ETC/server.json")
-  jq -n --arg d "$domain" --arg h "mail.$domain" --arg k "$key" --arg s "$sel" --argjson r "$relay" --argjson ag "$agents" \
-    '{domain:$d, hostname:$h, dkim:{selector:$s, key:$k}, agents:$ag} + (if $r == null then {} else {relay:$r} end)' >"$tmp"
+  jq -n --arg d "$domain" --arg h "mail.$domain" --arg k "$key" --arg s "$sel" --argjson r "$relay" --argjson ag "$agents" --argjson sg "$signer" \
+    '{domain:$d, hostname:$h, agents:$ag} + (if $sg == null then {dkim:{selector:$s, key:$k}} else {hostname:$d, signer:$sg} end) + (if $r == null then {} else {relay:$r} end)' >"$tmp"
   install -m 600 "$tmp" "$MAIL_ETC/server.json"; rm -f "$tmp"
 
   local exec
@@ -965,6 +984,23 @@ EOF
   "$SYSTEMCTL" enable --now "$UNIT" >&2 || fail "$E_VALIDATION" "the mail server did not start: journalctl -u $UNIT"
   "$SYSTEMCTL" restart "$UNIT"
   email_audit server setup "--domain=$domain" ${rh:+"--relay-host=$rh"}
+  if (( app )); then
+    # The box firewall shuts every port but ssh, 80 and 443 (harden.sh): mail comes in on 25.
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+      ufw allow 25/tcp comment 'mail (5dive email)' >/dev/null || warn "could not open port 25: mail from outside will not arrive"
+    fi
+    local ag n=0
+    for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
+      _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 || continue
+      (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
+    done
+    echo
+    echo "Every agent here has its own address now: <agent>@$domain ($n agents)."
+    echo "Mail to them arrives as a chat. Each agent sends at most 20 mails a day, this server 100,"
+    echo "and a first mail to a new address waits for your tap."
+    echo "A new agent gets its address with: sudo 5dive email connect <agent> --self-hosted"
+    return 0
+  fi
   echo
   echo "This box now takes mail for @$domain."
   _server_dns "$domain" "$key" "$sel" "$rh"

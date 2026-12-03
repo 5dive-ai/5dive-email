@@ -397,6 +397,16 @@ async function signInAgain(why: string) {
   if ((await p.exited) !== 0) say(`could not tell the owner the sign-in needs doing again: ${(await new Response(p.stderr).text()).trim().split('\n').pop()}`)
 }
 
+// DIVE-9864: one line to the owner when a bounce paused this agent's 5dive.app sending.
+async function tellOwnerPaused(what: 'agent' | 'server') {
+  const who = cfg!.name || AGENT
+  const line = what === 'server'
+    ? `Email: this server sends no mail for 30 days. Three mails bounced or were marked spam. ${who} can still receive mail.`
+    : `Email: a mail from ${who} (${cfg!.address}) bounced, so ${who} sends no mail for 24 hours. Receiving still works.`
+  const p = Bun.spawn([FIVEDIVE, 'agent', 'send', 'owner', `--message=${line}`], { stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' })
+  if ((await p.exited) !== 0) say(`could not tell the owner sending was paused: ${(await new Response(p.stderr).text()).trim().split('\n').pop()}`)
+}
+
 function checkFiles(files: string[]): string[] {
   if (files.length > MAX_OUT_FILES) throw new Error(`at most ${MAX_OUT_FILES} files per mail`)
   let total = 0
@@ -594,6 +604,9 @@ async function takeMail(raw: Buffer, release = false) {
   if (fromAddr === `postmaster@${self.split('@')[1]}` && cfg!.mode === 'local' && headerValues(raw, 'x-openagent-bounce')[0] === '1') {
     logLine('in', fromAddr, 0, 0, 'bounce')
     tell(String(p.text ?? '').trim().slice(0, 2000), { chat_id: 'postmaster', message_id: randomUUID().slice(0, 8), user: 'mail server', user_id: fromAddr, sender_role: 'system', ts: new Date().toISOString() })
+    // DIVE-9864: a bounce on 5dive.app paused sending; the owner hears it too (only our own server writes this header).
+    const paused = headerValues(raw, 'x-openagent-paused')[0]
+    if (paused === 'agent' || paused === 'server') void tellOwnerPaused(paused)
     saveState()
     return
   }
