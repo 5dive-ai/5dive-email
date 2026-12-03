@@ -74,6 +74,7 @@ MAIL_SPOOL="${EMAIL_MAIL_SPOOL:-/var/lib/5dive/mail}"
 MAIL_OPT="${EMAIL_MAIL_OPT:-/opt/5dive/oamail}"
 SYSTEMCTL="${EMAIL_SYSTEMCTL:-systemctl}"
 UNIT="5dive-mail"
+DIG="${EMAIL_DIG:-dig}"
 # DIVE-9120: 5dive's own Microsoft app (multi-tenant public client: no secret,
 # work/school AND personal accounts; registered in 5dive.onmicrosoft.com). It
 # only names the app at Microsoft's sign-in; tokens stay on this box. Empty = not
@@ -106,6 +107,10 @@ _addr_ok() { [[ "${#1}" -le 254 && "$1" =~ ^[a-z0-9.!#\$%\&\'*+/=?^_\`{|}~-]+@[a
 _host_ok() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 _port_ok() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( $1 > 0 && $1 < 65536 )); }
 _domain_ok() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; }
+# DIVE-9825: 5dive's own domains (and every <box>.5dive.com) publish DMARC
+# p=reject, so mail a box sends from one never arrives. mail.ts OUR_DOMAINS is the same list.
+_our_domain() { [[ "${1,,}" =~ (^|\.)5dive\.(com|ai|app)\.?$ ]]; }
+_our_domain_text() { printf "%s is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain." "$1"; }
 
 _agent_user() { printf '%s' "${EMAIL_AGENT_USER:-agent-$1}"; }
 _state_dir()  { printf '%s/agent-%s/.claude/channels/email' "$HOME_ROOT" "$1"; }
@@ -869,6 +874,7 @@ _server_setup() {
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email server setup --domain=<d>"
   [[ -r "$MAIL_ETC/server.json" && -z "$domain" ]] && domain=$(jq -r .domain "$MAIL_ETC/server.json")
   _domain_ok "$domain" || fail "$E_USAGE" "--domain=<a domain or subdomain your firm points at this box>, like ai.yourfirm.com"
+  _our_domain "$domain" && fail "$E_VALIDATION" "$(_our_domain_text "$domain")"
   # A named preset fills in a relay. Direct, DKIM-signed sending stays the
   # default: an established server's mail is delivered fine, and only a NEW cloud
   # account has port 25 out blocked (Hetzner until the first paid invoice,
@@ -1034,6 +1040,32 @@ for mail inside the office). $( [[ -n "$rh" ]] && echo "Outgoing mail goes throu
 EOF
 }
 
+# DIVE-9825: does <selector>._domainkey.<domain> carry this box's DKIM key?
+# 0 yes, 1 no (or no key), 2 could not check. The mail server refuses outside
+# mail on the same test (mailserver.ts outsideBlock), so status says what it does.
+_dkim_published() {  # <domain> <selector> <key file>
+  local pub="" txt="" p=""
+  [[ -n "$3" && -r "$3" ]] && pub=$(openssl rsa -in "$3" -pubout 2>/dev/null | grep -v '^-----' | tr -d '\n' || true)
+  [[ -n "$pub" ]] || return 1
+  command -v "$DIG" >/dev/null 2>&1 || return 2
+  txt=$("$DIG" +short TXT "$2._domainkey.$1" 2>/dev/null) || return 2
+  txt=$(tr -d '"\n\t ' <<<"$txt")
+  p=$(grep -oE '(^|;)p=[A-Za-z0-9+/=]+' <<<"$txt" | head -1 || true)
+  p="${p#;}"; p="${p#p=}"
+  [[ -n "$p" && "$p" == "$pub" ]] || return 1
+}
+
+# DIVE-9825: a plugin update brings a new mailserver.ts, but the server that
+# runs is the copy setup put in $MAIL_OPT. Any root email command brings that
+# copy level with the plugin and restarts the server, so a fix reaches boxes
+# set up long ago.
+_server_refresh() {
+  [[ $EUID -eq 0 && -f "$MAIL_OPT/mailserver.ts" ]] || return 0
+  cmp -s "$EMAIL_PLUGIN_ROOT/mailserver.ts" "$MAIL_OPT/mailserver.ts" && cmp -s "$EMAIL_PLUGIN_ROOT/mail.ts" "$MAIL_OPT/mail.ts" && return 0
+  install -m 644 "$EMAIL_PLUGIN_ROOT/mailserver.ts" "$EMAIL_PLUGIN_ROOT/mail.ts" "$MAIL_OPT/" 2>/dev/null || { warn "could not update the mail server in $MAIL_OPT"; return 0; }
+  "$SYSTEMCTL" restart "$UNIT" >/dev/null 2>&1 || warn "the mail server did not restart after its update: journalctl -u $UNIT"
+}
+
 _server_status() {
   local conf="$MAIL_ETC/server.json"
   [[ -r "$conf" ]] || { echo "no mail server on this box (sudo 5dive email server setup --domain=<d>)"; return 0; }
@@ -1045,10 +1077,17 @@ _server_status() {
   echo "agents:     $n ($(jq -r '.agents | keys | map(. + "@'"$domain"'") | join(", ")' "$conf"))"
   echo "relay:      $(jq -r '.relay.host // "none (straight to the recipient)"' "$conf")"
   _filters_line
-  if ! jq -e '.relay.host' "$conf" >/dev/null 2>&1 && ! _offline; then
-    local prc=0; _send_probe || prc=$?
+  if _our_domain "$domain"; then
+    echo "sending:    no: 5dive's domain, connect a mailbox (Gmail or Outlook) or your firm's domain. Mail to agents on this server still goes."
+  elif ! jq -e '.relay.host' "$conf" >/dev/null 2>&1 && ! _offline; then
+    local prc=0 dk=0; _send_probe || prc=$?
     case "$prc" in
-      0) echo "sending:    ok (port 25 out is open)" ;;
+      0) _dkim_published "$domain" "$(jq -r '.dkim.selector // "oa1"' "$conf")" "$(jq -r '.dkim.key // empty' "$conf")" || dk=$?
+         case "$dk" in
+           0) echo "sending:    ok (port 25 out is open, the DNS records are in)" ;;
+           1) echo "sending:    no: add the DNS records below first. Until then mail to outside addresses is refused; mail to agents on this server still goes." ;;
+           *) echo "sending:    port 25 out is open; could not check the DNS records (no dig here)" ;;
+         esac ;;
       1) echo "sending:    BLOCKED: this host shuts port 25 out, so mail will not arrive. Fix: sudo 5dive email server setup --relay=resend --task=<DIVE-N>, or ask the host to open port 25" ;;
       *) echo "sending:    could not check (no DNS here)" ;;
     esac
@@ -1061,6 +1100,7 @@ _server_status() {
 
 _email_main() {
   [[ "${1:-}" == agent ]] && shift
+  _server_refresh
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift
   case "$sub" in
     connect) email_connect "$@" ;;

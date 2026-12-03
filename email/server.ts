@@ -63,7 +63,7 @@ import {
   parseConfig, readState, trimState, remember, normAddr, threadRoot, chatIdOf, replySubject, nextReferences,
   renderInbound, gateFor, inboundGate, capLeft, countSent, afterAnswer, mayReach, SHUT_LINE, knockFileArgs, knockFiled,
   parseAnswer, messageIds, isAudio, voiceLine, MAX_VOICE_NOTES, MAX_HELD_IN, type Config, type State, type Held, type HeldIn, type Inbound,
-  verifySender, headerValues, parseFilterHeader, phishingSigns, readFiltered, ownerDigest, doorSlotFree, domainOf, FILTER_HEADER,
+  verifySender, headerValues, parseFilterHeader, phishingSigns, readFiltered, ownerDigest, doorSlotFree, domainOf, FILTER_HEADER, isOurDomain, ourDomainText,
 } from './mail.ts'
 
 const STATE_DIR = process.env.EMAIL_STATE_DIR || join(homedir(), '.claude', 'channels', 'email')
@@ -418,13 +418,25 @@ async function sendNow(o: Out): Promise<string> {
   const t = o.chat ? state.threads[o.chat] : undefined
   const mid = `<${randomUUID()}@${cfg!.address.split('@')[1]}>`
   const refs = t ? nextReferences(t.refs, t.last) : []
-  await (await smtp()).sendMail({
-    from: { name: cfg!.name || AGENT, address: cfg!.address },
-    to: o.to, cc: o.cc.length ? o.cc : undefined,
-    subject: o.subject, text: o.text, messageId: mid,
-    inReplyTo: t?.last, references: refs.length ? refs : undefined,
-    attachments: o.files.map(p => ({ path: p, filename: basename(p) })),
-  })
+  let info: any
+  try {
+    info = await (await smtp()).sendMail({
+      from: { name: cfg!.name || AGENT, address: cfg!.address },
+      to: o.to, cc: o.cc.length ? o.cc : undefined,
+      subject: o.subject, text: o.text, messageId: mid,
+      inReplyTo: t?.last, references: refs.length ? refs : undefined,
+      attachments: o.files.map(p => ({ path: p, filename: basename(p) })),
+    })
+  } catch (e: any) {
+    // DIVE-9825: every address refused at submission is an answer, not a hiccup: said plainly, never retried.
+    if (e?.code === 'EENVELOPE' && (e?.responseCode ?? 0) >= 500) {
+      logLine('refused', [...o.to, ...o.cc].join(','), o.text.length, o.files.length, 'refused at sending')
+      throw new PermanentSendError(`not sent: ${smtpWhy(e?.response ?? e?.message)}`)
+    }
+    throw e
+  }
+  // Some addresses refused, the rest taken: what went is recorded, what did not is said.
+  const rejected: string[] = (info?.rejected ?? []).map((r: any) => String(r?.address ?? r))
   countSent(state)
   // The agent wrote to them, so their answer is not a stranger's first mail.
   for (const a of [...o.to, ...o.cc]) remember(state.known, a)
@@ -436,8 +448,15 @@ async function sendNow(o: Out): Promise<string> {
   }
   saveState()
   logLine('out', o.to.join(','), o.text.length, o.files.length, o.chat ? 'reply' : 'new')
+  if (rejected.length) {
+    logLine('refused', rejected.join(','), o.text.length, o.files.length, 'refused at sending')
+    throw new PermanentSendError(`sent to ${[...o.to, ...o.cc].filter(a => !rejected.includes(a)).join(', ')}, but NOT to ${rejected.join(', ')}: ${smtpWhy(info?.rejectedErrors?.[0]?.response ?? 'refused')} (chat_id ${chat})`)
+  }
   return chat
 }
+
+/** "550 <text>" or nodemailer's "Can't send mail - …: 550 <text>" → <text>. */
+const smtpWhy = (s: unknown) => String(s ?? '').replace(/^.*?\b[45]\d\d[ -](\d\.\d+\.\d+ )?/, '').trim() || 'refused'
 
 async function sudoRun(args: string[]): Promise<string> {
   try {
@@ -457,6 +476,13 @@ async function sudoRun(args: string[]): Promise<string> {
 /** Send, or hold for the owner's tap. Returns the line the agent reads. */
 async function outbound(o: Out): Promise<string> {
   const all = [...new Set([...o.to, ...o.cc])]
+  // DIVE-9825: a box's own server on one of 5dive's domains can never deliver
+  // outside (DMARC p=reject). Refused before the owner is asked about it.
+  const own = domainOf(cfg!.address)
+  if (cfg!.mode === 'local' && isOurDomain(own) && all.some(a => domainOf(a) !== own)) {
+    logLine('refused', all.filter(a => domainOf(a) !== own).join(','), o.text.length, o.files.length, "5dive's domain")
+    throw new PermanentSendError(`not sent: ${ourDomainText(own)} Mail to agents on this server still goes.`)
+  }
   const refused = all.filter(a => gateFor(cfg!, state, a) === 'refused')
   if (refused.length) {
     logLine('refused', refused.join(','), o.text.length, o.files.length, 'owner said no')

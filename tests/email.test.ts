@@ -12,6 +12,7 @@ import {
   knockFileArgs, knockFiled, parseAnswer, isAudio, voiceLine, type Config, type Held,
   senderCheck, verifySender, mailboxTrust, parseAuthResults, headerValues, stripHeaders, orgDomain, rspamdVerdict, builtinSpam, clamdVerdict,
   filterHeaderValue, parseFilterHeader, phishingSigns, lookalike, readFiltered, ownerDigest, doorSlotFree, GTUBE, DAY_MS,
+  isOurDomain, dkimTxtCarries, outsideSendBlock,
 } from '../email/mail.ts'
 import { guardVerdict, newestSource } from '../email/guard.ts'
 
@@ -612,5 +613,39 @@ describe('microsoft sign-in', () => {
     } finally {
       id.stop()
     }
+  })
+})
+
+// DIVE-9825: a box never sends as 5dive's own domains (DMARC p=reject, no sp=),
+// and its own server sends outside only once its DKIM key is in the DNS.
+describe('outside mail that cannot pass DMARC (DIVE-9825)', () => {
+  const PUB = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAabc+/def='
+  test('our domains and every subdomain of them, nothing else', () => {
+    for (const d of ['5dive.com', 'wavy-bloom.5dive.com', 'WAVY-BLOOM.5DIVE.COM', 'x.5dive.ai', '5dive.app', 'a.b.5dive.app', 'box.5dive.com.'])
+      expect(isOurDomain(d)).toBe(true)
+    for (const d of ['example.com', 'not5dive.com', '5dive.com.example.com', 'my5dive.ai', '5dive.co', ''])
+      expect(isOurDomain(d)).toBe(false)
+  })
+  test('the DKIM record must carry THIS key, split or spaced as DNS hands it back', () => {
+    expect(dkimTxtCarries([[`v=DKIM1; k=rsa; p=${PUB}`]], PUB)).toBe(true)
+    expect(dkimTxtCarries([['v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC', 'AQEAabc+/def=']], PUB)).toBe(true)
+    expect(dkimTxtCarries([['v=spf1 -all'], [`v=DKIM1;p= ${PUB.slice(0, 20)} ${PUB.slice(20)}`]], PUB)).toBe(true)
+    expect(dkimTxtCarries([['v=DKIM1; k=rsa; p=MIIBsomeoneelse']], PUB)).toBe(false)
+    expect(dkimTxtCarries([['v=DKIM1; k=rsa; p=']], PUB)).toBe(false) // a revoked key
+    expect(dkimTxtCarries([], PUB)).toBe(false)
+    expect(dkimTxtCarries([[`p=${PUB}`]], '')).toBe(false)
+  })
+  test('the refusal: our domain always, a missing DKIM record only when the box sends straight out', () => {
+    const ok = { dkimTxt: [[`v=DKIM1; k=rsa; p=${PUB}`]], pubB64: PUB }
+    // wavy-bloom: DKIM published or not, relay or not, it is refused with the plain words.
+    for (const dkimNotNeeded of [false, true]) {
+      const why = outsideSendBlock({ domain: 'wavy-bloom.5dive.com', dkimNotNeeded, ...ok })
+      expect(why).toBe("wavy-bloom.5dive.com is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain.")
+    }
+    expect(outsideSendBlock({ domain: 'ai.example.com', dkimNotNeeded: false, ...ok })).toBeNull()
+    for (const bad of [{ dkimTxt: null, pubB64: PUB }, { dkimTxt: [['v=DKIM1; p=MIIBother']], pubB64: PUB }, { dkimTxt: ok.dkimTxt, pubB64: null }])
+      expect(outsideSendBlock({ domain: 'ai.example.com', dkimNotNeeded: false, ...bad })).toContain('refused until the DNS records for ai.example.com are published')
+    // A relay (or an office-only box) authenticates its own way: no DKIM record asked for.
+    expect(outsideSendBlock({ domain: 'ai.example.com', dkimNotNeeded: true, dkimTxt: null, pubB64: null })).toBeNull()
   })
 })
