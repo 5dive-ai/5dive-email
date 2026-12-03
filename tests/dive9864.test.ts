@@ -61,6 +61,11 @@ describe('signVia', () => {
     const down = await signVia(S, 'felix', 'a@example.com', MAIL, (async () => { throw new Error('offline') }) as unknown as typeof fetch)
     expect(down.ok === false && down.code).toBe(451)
   })
+  test('DIVE-9924: a paced mail is "try later" (451) and says when sending opens again', async () => {
+    const why = 'felix sends at most 2 mails a minute; sending opens again in 34 seconds (10:01:00 UTC)'
+    const r = await signVia(S, 'felix', 'a@example.com', MAIL, fakeFetch(429, { error: 'pace', why, retry_after: 34 }))
+    expect(r).toEqual({ ok: false, code: 451, why: `${why}. Send this mail again then, once.` })
+  })
   test('no box token: nothing is sent', async () => {
     const calls: Call[] = []
     const r = await signVia({ api: S.api, token_file: join(dir, 'none') }, 'felix', 'a@example.com', MAIL, fakeFetch(200, {}, calls))
@@ -68,7 +73,7 @@ describe('signVia', () => {
     expect(calls.length).toBe(0)
   })
   test('every refusal code has words', () => {
-    for (const e of ['cap', 'paused', 'stopped', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable']) expect(signerWhy(e, undefined).length).toBeGreaterThan(10)
+    for (const e of ['cap', 'pace', 'paused', 'stopped', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable']) expect(signerWhy(e, undefined).length).toBeGreaterThan(10)
   })
 })
 
