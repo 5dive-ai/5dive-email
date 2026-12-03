@@ -43,14 +43,14 @@
 
 import { readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, rmSync, chownSync, existsSync, appendFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, createPublicKey, randomUUID, timingSafeEqual } from 'node:crypto'
 import { resolveMx, resolve as dnsResolve } from 'node:dns/promises'
 import { connect as netConnect } from 'node:net'
 import { authenticate } from 'mailauth'
 import { hostname as osHost } from 'node:os'
 import { SMTPServer } from 'smtp-server'
 import nodemailer from 'nodemailer'
-import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, signVia, reportVia, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
+import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
 
 const CONF = process.env.OAMAIL_CONFIG || '/etc/5dive/mail/server.json'
 const SPOOL = process.env.OAMAIL_SPOOL || '/var/lib/5dive/mail'
@@ -243,6 +243,41 @@ const mx = new SMTPServer({
   },
 })
 
+// ── DIVE-9825: may this box send to outside addresses at all? ─────────────
+// Mail sent straight out passes DMARC only through this box's DKIM signature,
+// so it is refused AT SUBMISSION (a 5xx the sending agent or app sees: no
+// "sent", no bounce two hops later) while <selector>._domainkey.<domain> does
+// not carry this box's key, and always from one of 5dive's own domains.
+// A refusal is re-checked after a minute, so publishing the record is enough.
+// Office-only box (`5dive config local-only`, email not let out): the same files bin/email reads.
+const LOCAL_ONLY = process.env.FIVE_LOCAL_ONLY_FILE || '/etc/5dive/local-only'
+const officeOnly = () => {
+  if (!existsSync(LOCAL_ONLY)) return false
+  try { return !readFileSync(process.env.FIVE_LOCAL_ONLY_ALLOW_FILE || join(LOCAL_ONLY, '..', 'local-only.allow'), 'utf8').split('\n').some(l => l.trim() === 'email') } catch { return true }
+}
+const RECHECK_MS = Number(process.env.OAMAIL_DKIM_RECHECK_MS || 60_000)
+let blockCache: { key: string; at: number; why: string | null } | null = null
+async function outsideBlock(): Promise<string | null> {
+  const d = conf.dkim
+  const dkimNotNeeded = !!conf.relay || officeOnly()
+  const signedBy5dive = !!conf.signer
+  const key = `${conf.domain}|${d?.selector ?? ''}|${d?.key ?? ''}|${dkimNotNeeded}|${signedBy5dive}`
+  if (blockCache && blockCache.key === key && Date.now() - blockCache.at < (blockCache.why ? RECHECK_MS : 600_000)) return blockCache.why
+  let pub: string | null = null, txt: string[][] | null = null
+  if (!isOurDomain(conf.domain) && !dkimNotNeeded && d) { // (a 5dive.app signer has no d)
+    try { pub = createPublicKey(readFileSync(d.key, 'utf8')).export({ type: 'spki', format: 'der' }).toString('base64') } catch (e) { log(`the DKIM key cannot be read: ${e}`) }
+    try {
+      txt = (await resolver(`${d.selector}._domainkey.${conf.domain}`, 'TXT')) as string[][]
+    } catch (e: any) {
+      // Not there at all is an answer; a DNS failure is not, and refuses nothing.
+      if (e?.code !== 'ENOTFOUND' && e?.code !== 'ENODATA') { log(`the DKIM record check failed (${e?.code ?? e}); not refusing on it`); return null }
+    }
+  }
+  const why = outsideSendBlock({ domain: conf.domain, dkimNotNeeded, dkimTxt: txt, pubB64: pub, signedBy5dive })
+  blockCache = { key, at: Date.now(), why }
+  return why
+}
+
 // ── 127.0.0.1:587, the agents' submission port ──────────────────────────────
 function passOk(agent: string, pass: string): boolean {
   const want = Buffer.from(conf.agents[agent]?.pass_sha256 ?? '', 'hex')
@@ -271,6 +306,14 @@ const sub = new SMTPServer({
   onMailFrom(addr, s, cb) {
     if (localAgent(conf, normAddr(addr.address)) !== s.user) return cb(Object.assign(new Error('send as yourself only'), { responseCode: 553 }))
     cb()
+  },
+  async onRcptTo(addr, s, cb) {
+    // A colleague on this box always; anyone else only when the mail can arrive.
+    if (localAgent(conf, normAddr(addr.address))) return cb()
+    const why = await outsideBlock().catch(() => null)
+    if (!why) return cb()
+    log(`out refused\tagent=${s.user}\tto=${normAddr(addr.address) ?? '-'}\t${isOurDomain(conf.domain) ? "5dive's domain" : 'DKIM record not published'}`)
+    cb(Object.assign(new Error(why), { responseCode: 550 }))
   },
   async onData(stream, s, cb) {
     try {
@@ -388,7 +431,7 @@ function bounce(j: Job, rcpts: string[], why: string, paused?: { stopped?: boole
     ...(paused ? [`X-OpenAgent-Paused: ${paused.stopped ? 'server' : 'agent'}`] : []),
     'Content-Type: text/plain; charset=utf-8',
     '',
-    `Your mail to ${rcpts.join(', ')} could not be delivered: ${why.slice(0, 500)}${pause}`,
+    `Your mail to ${rcpts.join(', ')} did not arrive: ${why.slice(0, 500)}${pause}`,
   ].join('\r\n')
   // A bounce is a note for the agent, not a person writing: marked so the
   // channel does not deliver it as a chat; it shows in the server log instead.

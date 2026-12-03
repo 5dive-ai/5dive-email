@@ -140,6 +140,22 @@ run server setup --domain=example.com --relay=resend --relay-host=smtp.example.c
 run server setup --domain=example.com --relay=postmark
 [[ $RC == 2 && "$OUT" == *"--relay-host"* ]] && ok "R4 an unknown preset is refused, pointing at --relay-host" || bad "R4 unknown preset" "$RC $OUT"
 
+echo "5dive's own domains are refused (DIVE-9825)"
+for d in wavy-bloom.5dive.com 5dive.com x.5dive.ai 5dive.app WAVY-BLOOM.5dive.COM; do
+  run server setup --domain=$d --relay=resend
+  [[ $RC == 3 && "$OUT" == *"${d,,} is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain."* && ! -e "$W/etc/server.json" ]] \
+    && ok "O1 setup --domain=$d is refused in plain words, nothing written" || bad "O1 ours $d" "$RC $OUT"
+done
+run server setup --domain=not5dive.com --relay=resend
+[[ $RC == 6 ]] && ok "O2 a look-alike (not5dive.com) is not ours: setup goes on" || bad "O2 lookalike" "$RC $OUT"
+# DIVE-9864: the one exception is the box's own <name>.5dive.app, signed by 5dive (--5dive-app).
+printf 'NAME=great-flint.5dive.app\n' >"$W/app-name"; printf 'https://api.example.com\n' >"$W/api-base"; printf 'CONNECTORD_TOKEN=t\n' >"$W/conn.env"
+EMAIL_APP_NAME_FILE="$W/app-name" EMAIL_API_BASE_FILE="$W/api-base" EMAIL_CONNECTORD_ENV="$W/conn.env" run server setup --5dive-app
+[[ $RC != 3 && "$OUT" != *"5dive's own domain"* ]] && ok "O3 setup --5dive-app on great-flint.5dive.app goes past the 5dive-domain refusal" || bad "O3 5dive-app" "$RC $OUT"
+run server setup --domain=great-flint.5dive.app --relay=resend
+[[ $RC == 3 && "$OUT" == *"great-flint.5dive.app is 5dive's own domain"* ]] && ok "O4 the same name as a plain --domain (no 5dive signing) is still refused" || bad "O4 plain app" "$RC $OUT"
+rm -f "$W/etc/server.json"
+
 echo "can this box send? (port 25 out, DIVE-8347)"
 greeter() {  # <name> <greeting>: start a fake mail server, its port in $GPORT
   local d="$W/g-$1"; mkdir -p "$d"
@@ -214,8 +230,48 @@ OUT=$(bash "$BIN" status max 2>&1)
 
 EMAIL_SEND_PROBE_HOSTS=$SHUT run server status
 [[ "$OUT" == *"sending:    BLOCKED"*"--relay=resend"* ]] && ok "P9 server status shows sending BLOCKED and the fix" || bad "P9 status shut" "$RC $OUT"
+# DIVE-9825: "ok" only when the box's DKIM key is in the DNS too (the server refuses outside mail until then).
+openssl genrsa -out "$W/etc/dkim.key" 2048 2>/dev/null
+jq --arg k "$W/etc/dkim.key" '.dkim = {selector:"oa1", key:$k}' "$W/etc/server.json" >"$W/s" && cat "$W/s" >"$W/etc/server.json"
+PUB=$(openssl rsa -in "$W/etc/dkim.key" -pubout 2>/dev/null | grep -v '^-----' | tr -d '\n')
+cat >"$W/dig" <<'DIG'
+#!/usr/bin/env bash
+echo "$*" >>"$DIG_LOG"; [[ -s "$DIG_TXT" ]] && cat "$DIG_TXT"; exit 0
+DIG
+chmod +x "$W/dig"; export EMAIL_DIG="$W/dig" DIG_LOG="$W/dig.log" DIG_TXT="$W/dig.txt"
+# As DNS hands it back: split in 255-byte strings.
+printf '"v=DKIM1; k=rsa; p=%s" "%s"\n' "${PUB:0:200}" "${PUB:200}" >"$W/dig.txt"
 EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
-[[ "$OUT" == *"sending:    ok"* ]] && ok "P9b server status shows sending ok when port 25 is open" || bad "P9b status open" "$RC $OUT"
+[[ "$OUT" == *"sending:    ok"* ]] && grep -q 'TXT oa1._domainkey.example.com' "$W/dig.log" \
+  && ok "P9b server status shows sending ok when port 25 is open and the DKIM record carries this box's key" || bad "P9b status open" "$RC $OUT"
+printf '"v=DKIM1; k=rsa; p=MIIBsomeoneelse"\n' >"$W/dig.txt"
+EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+[[ "$OUT" == *"sending:    no: add the DNS records below first"* && "$OUT" != *"sending:    ok"* && "$OUT" == *"oa1._domainkey.example.com"*"$PUB"* ]] \
+  && ok "P9c a DKIM record with another key (or none): status says sending no, and lists the record" || bad "P9c dkim missing" "$RC $OUT"
+: >"$W/dig.txt"
+EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+[[ "$OUT" == *"sending:    no: add the DNS records"* ]] && ok "P9d no DKIM record at all: sending no" || bad "P9d no record" "$RC $OUT"
+cp "$W/etc/server.json" "$W/server.json.keep"
+jq '.domain = "wavy-bloom.5dive.com"' "$W/server.json.keep" >"$W/etc/server.json"
+EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+[[ "$OUT" == *"sending:    no: 5dive's domain, connect a mailbox"* && "$OUT" != *"sending:    ok"* ]] && ok "P9e a box on <box>.5dive.com: status says it can never send outside" || bad "P9e ours status" "$RC $OUT"
+EMAIL_SEND_PROBE_HOSTS=$OPEN run server setup
+[[ $RC == 3 && "$OUT" == *"wavy-bloom.5dive.com is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain."* && "$OUT" != *"Installing"* ]] \
+  && ok "P9f re-running setup on such a box (domain from its config) is refused in the same words" || bad "P9f ours rerun" "$RC $OUT"
+jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.example.com", token_file:"/x"}' "$W/server.json.keep" >"$W/etc/server.json"
+EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+[[ "$OUT" == *"sending:    signed by 5dive"* && "$OUT" != *"5dive's domain, connect"* ]] && ok "P9g a box on its own 5dive.app name, signed by 5dive: status says it sends (DIVE-9864)" || bad "P9g signer status" "$RC $OUT"
+cp "$W/server.json.keep" "$W/etc/server.json"
+
+echo "the installed mail server follows the plugin (DIVE-9825)"
+mkdir -p "$W/opt"; echo '// old' >"$W/opt/mailserver.ts"; cp "$ROOT/email/mail.ts" "$W/opt/mail.ts"
+printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n' "$W/ctl.log" >"$W/systemctl"; chmod +x "$W/systemctl"
+EMAIL_MAIL_OPT="$W/opt" EMAIL_SYSTEMCTL="$W/systemctl" EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+cmp -s "$ROOT/email/mailserver.ts" "$W/opt/mailserver.ts" && grep -qx 'restart 5dive-mail' "$W/ctl.log" \
+  && ok "U1 an older mail server copy is replaced by the plugin's and restarted" || bad "U1 refresh" "$(cat "$W/ctl.log" 2>/dev/null)"
+: >"$W/ctl.log"
+EMAIL_MAIL_OPT="$W/opt" EMAIL_SYSTEMCTL="$W/systemctl" EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+! grep -q '^restart' "$W/ctl.log" && ok "U2 already the same: no restart" || bad "U2 needless restart" "$(cat "$W/ctl.log")"
 
 echo "status, disconnect"
 OUT=$(FIVEDIVE_JSON_MODE=1 bash "$BIN" status max 2>&1)

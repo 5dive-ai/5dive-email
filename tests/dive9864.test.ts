@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { relaxedBodyHash, splitMail, signVia, reportVia, signerWhy, type Signer } from '../email/mail.ts'
+import { relaxedBodyHash, splitMail, signVia, reportVia, signerWhy, isBoxAppName, outsideSendBlock, type Signer } from '../email/mail.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'dive9864-'))
 const tokenFile = join(dir, 'connectord.env')
@@ -79,5 +79,27 @@ describe('reportVia', () => {
     expect(calls[0].url).toBe('https://api.example.com/server/mail/report')
     expect(JSON.parse(String(calls[0].init.body))).toEqual({ agent: 'felix', kind: 'bounce' })
     expect(await reportVia(S, 'felix', 'bounce', fakeFetch(503, {}))).toBe(null)
+  })
+})
+
+// DIVE-9825 (main since e714b919) refuses every 5dive domain; a box's own
+// <name>.5dive.app is the one exception, and only while 5dive signs its mail.
+describe("the box's own 5dive.app name is the one exception to DIVE-9825", () => {
+  const none = { dkimNotNeeded: false, dkimTxt: null, pubB64: null }
+  test('signed by 5dive: <name>.5dive.app may send outside', () => {
+    expect(outsideSendBlock({ domain: 'great-flint.5dive.app', ...none, signedBy5dive: true })).toBeNull()
+    expect(outsideSendBlock({ domain: 'GREAT-FLINT.5dive.app.', ...none, signedBy5dive: true })).toBeNull()
+  })
+  test('not signed by 5dive: still refused, in the same words as before', () => {
+    expect(outsideSendBlock({ domain: 'great-flint.5dive.app', ...none })).toContain("great-flint.5dive.app is 5dive's own domain")
+    expect(outsideSendBlock({ domain: 'great-flint.5dive.app', ...none, signedBy5dive: false })).toContain("5dive's own domain")
+  })
+  test('signing never opens 5dive.app itself, a deeper name, or another 5dive domain', () => {
+    for (const d of ['5dive.app', 'a.b.5dive.app', 'wavy-bloom.5dive.com', 'x.5dive.ai', '-bad.5dive.app'])
+      expect(outsideSendBlock({ domain: d, ...none, signedBy5dive: true })).toContain("5dive's own domain")
+  })
+  test('isBoxAppName: exactly one label under 5dive.app', () => {
+    expect(isBoxAppName('bright-lark.5dive.app')).toBe(true)
+    for (const d of ['5dive.app', 'a.b.5dive.app', 'x.5dive.com', 'x5dive.app', 'evil.com']) expect(isBoxAppName(d)).toBe(false)
   })
 })
