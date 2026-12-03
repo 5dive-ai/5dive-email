@@ -58,6 +58,12 @@
 #       --relay=resend sends through Resend (smtp.resend.com, login "resend",
 #       the API key through the one-time link). Postmark, Amazon SES or the
 #       firm's own server: --relay-host.
+#   server setup --5dive-app [--if-needed]
+#       DIVE-9864/9924: every agent at <agent>@<this server's name>.5dive.app,
+#       each mail signed and counted by 5dive. The name comes from 5dive's API,
+#       asked as this box (5dive names a cloud box that has none). --if-needed:
+#       when mail for that name is already on, only agents without an address
+#       get one (the nightly update and a new agent run this).
 #   server status
 #   server check              can this box send mail itself? (port 25 out)
 #       Setup runs the same check when no relay is named, and stops if the host
@@ -80,6 +86,10 @@ MAIL_SPOOL="${EMAIL_MAIL_SPOOL:-/var/lib/5dive/mail}"
 APP_NAME_FILE="${EMAIL_APP_NAME_FILE:-/etc/5dive/app-name}"
 API_BASE_FILE="${EMAIL_API_BASE_FILE:-/etc/5dive/api-base}"
 CONNECTORD_ENV="${EMAIL_CONNECTORD_ENV:-/etc/5dive/connectord.env}"
+# DIVE-9924: a cloud box has no api-base file (only an office box writes one),
+# so 5dive's own API is the default, as the CLI's five_api_base() does.
+FIVE_API_DEFAULT="${EMAIL_API_DEFAULT:-https://api.5dive.com}"
+CURL="${EMAIL_CURL:-curl}"
 MAIL_OPT="${EMAIL_MAIL_OPT:-/opt/5dive/oamail}"
 SYSTEMCTL="${EMAIL_SYSTEMCTL:-systemctl}"
 UNIT="5dive-mail"
@@ -925,12 +935,44 @@ _server_check() {
   esac
 }
 
+# DIVE-9924: this server's <name>.5dive.app from 5dive (GET /server/mail, as the
+# box). Prints the name, or nothing (no answer, or no name could be given).
+_app_domain() {  # <api>
+  local tok out
+  tok=$(_read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN) || return 1
+  out=$("$CURL" -fsS -m 20 -H "authorization: Bearer $tok" "${1%/}/server/mail" 2>/dev/null) || return 1
+  unset tok
+  jq -r '.domain // empty' <<<"$out" 2>/dev/null
+}
+
+# Every agent here gets <agent>@<domain>. `new`: only those without that address yet.
+_app_give_addresses() {  # <domain> all|new
+  local domain="$1" which="$2" ag n=0 have=0
+  for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
+    _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 || continue
+    if [[ "$which" == new ]] && [[ "$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null)" == "$ag@$domain" ]]; then
+      have=$((have + 1)); continue
+    fi
+    (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
+  done
+  if [[ "$which" == new ]]; then
+    echo "Mail for $domain is on. $n agent(s) got an address now, $have had one already."
+    return 0
+  fi
+  echo
+  echo "Every agent here has its own address now: <agent>@$domain ($n agents)."
+  echo "Mail to them arrives as a chat. Each agent sends at most 20 mails a day and 2 a minute,"
+  echo "this server 100 a day, and a first mail to a new address waits for your tap."
+  echo "A new agent gets its address by itself."
+}
+
 _server_setup() {
-  local domain="" rh="" rp=587 rl="" task="" preset="" app=0 a
+  local domain="" rh="" rp=587 rl="" task="" preset="" app=0 if_needed=0 a
   for a in "$@"; do
     case "$a" in
       --domain=*) domain="${a#*=}"; domain="${domain,,}" ;;
       --5dive-app) app=1 ;;
+      --if-needed) if_needed=1 ;;
       --relay=*) preset="${a#*=}" ;;
       --relay-host=*) rh="${a#*=}" ;;
       --relay-port=*) rp="${a#*=}" ;;
@@ -946,11 +988,26 @@ _server_setup() {
   local signer=null
   if (( app )); then
     [[ -z "$domain$rh$preset" ]] || fail "$E_USAGE" "--5dive-app takes no --domain or relay: the address is this server's own 5dive.app name"
-    domain=$(sed -n 's/^NAME=//p' "$APP_NAME_FILE" 2>/dev/null | head -1)
-    [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.5dive\.app$ ]] || fail "$E_NOT_FOUND" "this server has no 5dive.app name yet"
+    # DIVE-9924: a cloud box holds neither /etc/5dive/app-name (only a self-hosted
+    # link writes it) nor /etc/5dive/api-base (office boxes only). It asks 5dive,
+    # as the box, which name it has: 5dive names a box that has none on that call.
     local api; api=$(grep -m1 -E '^https?://[^[:space:]]+$' "$API_BASE_FILE" 2>/dev/null || true)
-    [[ -n "$api" ]] && grep -q '^CONNECTORD_TOKEN=.' "$CONNECTORD_ENV" 2>/dev/null || fail "$E_NOT_FOUND" "this server is not linked to 5dive, so 5dive cannot sign its mail"
+    [[ -n "$api" ]] || api="$FIVE_API_DEFAULT"
+    _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN >/dev/null || fail "$E_NOT_FOUND" "this server is not linked to 5dive, so 5dive cannot sign its mail"
+    domain=$(_app_domain "$api" || true)
+    [[ -n "$domain" ]] || domain=$(sed -n 's/^NAME=//p' "$APP_NAME_FILE" 2>/dev/null | head -1 || true)
+    [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.5dive\.app$ ]] || fail "$E_NOT_FOUND" "this server has no 5dive.app name yet"
     signer=$(jq -n --arg a "$api" --arg t "$CONNECTORD_ENV" '{api:$a, token_file:$t}')
+    # --if-needed (the nightly update and a new agent run it): a mail server already
+    # up for this name only gives the agents that have none their address.
+    if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] \
+       && [[ "$(jq -r 'if .signer then .domain else "" end' "$MAIL_ETC/server.json" 2>/dev/null)" == "$domain" ]] \
+       && "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null; then
+      _app_give_addresses "$domain" new
+      return 0
+    fi
+  elif (( if_needed )); then
+    fail "$E_USAGE" "--if-needed goes with --5dive-app"
   fi
   [[ -r "$MAIL_ETC/server.json" && -z "$domain" ]] && domain=$(jq -r .domain "$MAIL_ETC/server.json")
   _domain_ok "$domain" || fail "$E_USAGE" "--domain=<a domain or subdomain your firm points at this box>, like ai.yourfirm.com"
@@ -1057,16 +1114,7 @@ EOF
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
       ufw allow 25/tcp comment 'mail (5dive email)' >/dev/null || warn "could not open port 25: mail from outside will not arrive"
     fi
-    local ag n=0
-    for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
-      _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 || continue
-      (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
-    done
-    echo
-    echo "Every agent here has its own address now: <agent>@$domain ($n agents)."
-    echo "Mail to them arrives as a chat. Each agent sends at most 20 mails a day, this server 100,"
-    echo "and a first mail to a new address waits for your tap."
-    echo "A new agent gets its address with: sudo 5dive email connect <agent> --self-hosted"
+    _app_give_addresses "$domain" all
     return 0
   fi
   echo

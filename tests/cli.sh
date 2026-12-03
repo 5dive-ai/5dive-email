@@ -29,6 +29,7 @@ case "$1 $2" in
   "agent info") [[ "$3" == max ]] || exit 4
     printf '{"ok":true,"data":{"name":"max","type":"%s","channels":"%s"}}\n' "${STUB_TYPE:-claude}" "$(cat "$STUB_CHANNELS")" ;;
   "agent config") echo "${5#channels=}" >"$STUB_CHANNELS" ;;
+  "agent list") printf '{"ok":true,"data":[%s]}\n' "$(for a in ${STUB_AGENTS:-}; do printf '{"name":"%s"}' "$a"; done | sed 's/}{/},{/g')" ;;
 esac
 exit 0
 STUB
@@ -184,6 +185,27 @@ run server setup --domain=great-flint.5dive.app --relay=resend
 [[ $RC == 3 && "$OUT" == *"great-flint.5dive.app is 5dive's own domain"* ]] && ok "O4 the same name as a plain --domain (no 5dive signing) is still refused" || bad "O4 plain app" "$RC $OUT"
 rm -f "$W/etc/server.json"
 
+echo "a cloud box: no app-name file, no api-base file (DIVE-9924)"
+# A stub curl: records the call, answers what $CURL_ANSWER says (or fails when it is "down").
+printf '#!/usr/bin/env bash\necho "$*" >>"%s"\n[[ "$CURL_ANSWER" == down ]] && exit 7\nprintf "%%s" "$CURL_ANSWER"\n' "$W/curl.log" >"$W/curl"; chmod +x "$W/curl"
+cloud() { EMAIL_CURL="$W/curl" EMAIL_APP_NAME_FILE="$W/none/app-name" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/conn.env" "$@"; }
+: >"$W/curl.log"
+CURL_ANSWER='{"domain":"great-flint.5dive.app","sending":"ok"}' cloud run server setup --5dive-app
+[[ $RC != 2 && $RC != 4 && "$OUT" == *"Installing OpenAgent Mail"* ]] \
+  && grep -qF -- "-H authorization: Bearer t https://api.5dive.com/server/mail" "$W/curl.log" \
+  && ok "N1 setup --5dive-app with neither file: asks 5dive's API (the default) for the name, as the box, and goes on to install" || bad "N1 cloud setup" "$RC $OUT $(cat "$W/curl.log")"
+CURL_ANSWER='{"domain":null,"sending":"no_name"}' cloud run server setup --5dive-app
+[[ $RC == 4 && "$OUT" == *"this server has no 5dive.app name yet"* && ! -e "$W/etc/server.json" ]] && ok "N2 5dive gives no name: exit 4 in words, never a silent exit 2" || bad "N2 no name" "$RC $OUT"
+CURL_ANSWER=down cloud run server setup --5dive-app
+[[ $RC == 4 && "$OUT" == *"no 5dive.app name yet"* ]] && ok "N3 the API does not answer and no name file: the same plain refusal" || bad "N3 api down" "$RC $OUT"
+CURL_ANSWER=down EMAIL_CURL="$W/curl" EMAIL_APP_NAME_FILE="$W/app-name" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/conn.env" run server setup --5dive-app
+[[ $RC != 2 && $RC != 4 && "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "N4 a self-hosted box's name file still works when the API is down" || bad "N4 name file" "$RC $OUT"
+CURL_ANSWER='{"domain":"great-flint.5dive.app"}' EMAIL_CURL="$W/curl" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/none/conn.env" run server setup --5dive-app
+[[ $RC == 4 && "$OUT" == *"not linked to 5dive"* ]] && ok "N5 no box token: not linked, in words" || bad "N5 no token" "$RC $OUT"
+run server setup --domain=example.com --if-needed
+[[ $RC == 2 && "$OUT" == *"--if-needed goes with --5dive-app"* ]] && ok "N6 --if-needed alone is refused" || bad "N6 if-needed alone" "$RC $OUT"
+rm -f "$W/etc/server.json"
+
 echo "can this box send? (port 25 out, DIVE-8347)"
 greeter() {  # <name> <greeting>: start a fake mail server, its port in $GPORT
   local d="$W/g-$1"; mkdir -p "$d"
@@ -290,6 +312,22 @@ jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api
 EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
 [[ "$OUT" == *"sending:    signed by 5dive"* && "$OUT" != *"5dive's domain, connect"* ]] && ok "P9g a box on its own 5dive.app name, signed by 5dive: status says it sends (DIVE-9864)" || bad "P9g signer status" "$RC $OUT"
 cp "$W/server.json.keep" "$W/etc/server.json"
+
+echo "setup --5dive-app --if-needed: the nightly run and a new agent (DIVE-9924)"
+cp "$W/etc/server.json" "$W/server.json.keep2"; cp "$CFG" "$W/cfg.keep2"
+jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.5dive.com", token_file:"/x"}' "$W/server.json.keep2" >"$W/etc/server.json"
+printf '#!/usr/bin/env bash\necho "$*" >>"%s"\nexit 0\n' "$W/ctl2.log" >"$W/systemctl2"; chmod +x "$W/systemctl2"
+: >"$W/ctl2.log"
+CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" == *"Mail for great-flint.5dive.app is on. 1 agent(s) got an address now, 0 had one already."* && "$OUT" != *"Installing"* \
+   && "$(jq -r .address "$CFG")" == "max@great-flint.5dive.app" ]] && ! grep -q '^restart' "$W/ctl2.log" \
+  && ok "N7 mail already on for this name: only the agent with no address gets one; nothing reinstalled or restarted" || bad "N7 if-needed" "$RC $OUT $(cat "$W/ctl2.log")"
+CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" == *"0 agent(s) got an address now, 1 had one already."* ]] && ok "N8 run again: nothing to do, said so" || bad "N8 again" "$RC $OUT"
+printf '#!/usr/bin/env bash\n[[ "$1" == is-active ]] && exit 3\nexit 0\n' >"$W/systemctl3"; chmod +x "$W/systemctl3"
+CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl3" cloud run server setup --5dive-app --if-needed
+[[ "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "N9 the mail server is not running: --if-needed does the whole setup" || bad "N9 not running" "$RC $OUT"
+cp "$W/server.json.keep2" "$W/etc/server.json"; cp "$W/cfg.keep2" "$CFG"
 
 echo "the installed mail server follows the plugin (DIVE-9825)"
 mkdir -p "$W/opt"; echo '// old' >"$W/opt/mailserver.ts"; cp "$ROOT/email/mail.ts" "$W/opt/mail.ts"

@@ -770,6 +770,8 @@ function signerAuth(s: Signer): string | null {
 export function signerWhy(error: string, why: string | undefined): string {
   switch (error) {
     case 'cap': return `${why ?? 'the daily limit is reached'}. Sending opens again after midnight UTC.`
+    // DIVE-9924: the per-minute pace; 5dive's words say when sending opens again.
+    case 'pace': return `${why ?? 'too many mails this minute; sending opens again in a minute'}. Send this mail again then, once.`
     case 'paused': return why ?? 'a mail bounced, so sending is paused for a day.'
     case 'stopped': return 'this server sends no mail for 30 days: three mails bounced or were marked spam.'
     case 'receive_only': return why === 'self_hosted' || why === 'not_hetzner'
