@@ -50,7 +50,7 @@ import { authenticate } from 'mailauth'
 import { hostname as osHost } from 'node:os'
 import { SMTPServer } from 'smtp-server'
 import nodemailer from 'nodemailer'
-import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, outsideSendBlock, type Endpoint, type SpamVerdict } from './mail.ts'
+import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
 
 const CONF = process.env.OAMAIL_CONFIG || '/etc/5dive/mail/server.json'
 const SPOOL = process.env.OAMAIL_SPOOL || '/var/lib/5dive/mail'
@@ -68,7 +68,9 @@ const UNDER_BUN = typeof (globalThis as any).Bun !== 'undefined'
 const NO_TLS = UNDER_BUN ? ['STARTTLS'] : []
 
 type AgentBox = { maildir: string; uid: number; gid: number; pass_sha256: string; spam?: boolean; virus?: boolean }
-type Conf = { domain: string; hostname?: string; dkim?: { selector: string; key: string }; relay?: Endpoint; agents: Record<string, AgentBox>; max_bytes?: number }
+// DIVE-9864: `signer` set = the domain is this box's <name>.5dive.app; 5dive signs
+// every outgoing mail (mail.ts signVia) and the box holds no key for it.
+type Conf = { domain: string; hostname?: string; dkim?: { selector: string; key: string }; relay?: Endpoint; signer?: Signer; agents: Record<string, AgentBox>; max_bytes?: number }
 
 function loadConf(): Conf {
   const c = JSON.parse(readFileSync(CONF, 'utf8'))
@@ -258,10 +260,11 @@ let blockCache: { key: string; at: number; why: string | null } | null = null
 async function outsideBlock(): Promise<string | null> {
   const d = conf.dkim
   const dkimNotNeeded = !!conf.relay || officeOnly()
-  const key = `${conf.domain}|${d?.selector ?? ''}|${d?.key ?? ''}|${dkimNotNeeded}`
+  const signedBy5dive = !!conf.signer
+  const key = `${conf.domain}|${d?.selector ?? ''}|${d?.key ?? ''}|${dkimNotNeeded}|${signedBy5dive}`
   if (blockCache && blockCache.key === key && Date.now() - blockCache.at < (blockCache.why ? RECHECK_MS : 600_000)) return blockCache.why
   let pub: string | null = null, txt: string[][] | null = null
-  if (!isOurDomain(conf.domain) && !dkimNotNeeded && d) {
+  if (!isOurDomain(conf.domain) && !dkimNotNeeded && d) { // (a 5dive.app signer has no d)
     try { pub = createPublicKey(readFileSync(d.key, 'utf8')).export({ type: 'spki', format: 'der' }).toString('base64') } catch (e) { log(`the DKIM key cannot be read: ${e}`) }
     try {
       txt = (await resolver(`${d.selector}._domainkey.${conf.domain}`, 'TXT')) as string[][]
@@ -270,7 +273,7 @@ async function outsideBlock(): Promise<string | null> {
       if (e?.code !== 'ENOTFOUND' && e?.code !== 'ENODATA') { log(`the DKIM record check failed (${e?.code ?? e}); not refusing on it`); return null }
     }
   }
-  const why = outsideSendBlock({ domain: conf.domain, dkimNotNeeded, dkimTxt: txt, pubB64: pub })
+  const why = outsideSendBlock({ domain: conf.domain, dkimNotNeeded, dkimTxt: txt, pubB64: pub, signedBy5dive })
   blockCache = { key, at: Date.now(), why }
   return why
 }
@@ -319,9 +322,17 @@ const sub = new SMTPServer({
       const rcpts = s.envelope.rcptTo.map(r => normAddr(r.address)).filter(Boolean) as string[]
       const local = rcpts.filter(r => localAgent(conf, r))
       // A colleague agent on this box logged in as itself: that is the sender check.
-      const clean = stripHeaders(raw, n => n.startsWith('x-openagent-'))
-      for (const r of local) dropInMaildir(localAgent(conf, r)!, Buffer.concat([stamp('127.0.0.1', helo()), Buffer.from(`Authentication-Results: ${helo()}; auth=pass smtp.auth=${from}\r\n`), clean]))
+      let clean = stripHeaders(raw, n => n.startsWith('x-openagent-'))
       const away = rcpts.filter(r => !localAgent(conf, r))
+      // DIVE-9864: on 5dive.app every outside mail is signed by 5dive, one
+      // recipient per mail, and refused here (the agent sees why) when 5dive says no.
+      if (conf.signer && away.length) {
+        if (away.length > 1 || local.length) return cb(Object.assign(new Error('on a 5dive.app address a mail goes to one person: send one mail per recipient'), { responseCode: 550 }))
+        const sg = await signVia(conf.signer, s.user, away[0], clean)
+        if (!sg.ok) { log(`out refused by 5dive\tagent=${s.user}\t${sg.why}`); return cb(Object.assign(new Error(sg.why), { responseCode: sg.code })) }
+        clean = sg.raw
+      }
+      for (const r of local) dropInMaildir(localAgent(conf, r)!, Buffer.concat([stamp('127.0.0.1', helo()), Buffer.from(`Authentication-Results: ${helo()}; auth=pass smtp.auth=${from}\r\n`), clean]))
       if (away.length) enqueue({ id: randomUUID(), from, to: away, raw: clean.toString('base64'), first: Date.now(), tries: 0, next: 0 })
       log(`out\tagent=${s.user}\tlocal=${local.length}\tqueued=${away.length}`)
       cb()
@@ -362,7 +373,7 @@ async function sendVia(t: Parameters<typeof nodemailer.createTransport>[0], j: J
 
 /** Deliver one job: through the relay, or to each recipient domain's MX. Returns recipients still owed. */
 async function deliverJob(j: Job): Promise<{ left: string[]; permanent: string[]; error?: string }> {
-  const dkim = dkimOpt()
+  const dkim = conf.signer ? undefined : dkimOpt() // 5dive.app: signed already
   const r = conf.relay
   if (r) {
     try {
@@ -401,9 +412,12 @@ async function deliverJob(j: Job): Promise<{ left: string[]; permanent: string[]
   return { left, permanent, error }
 }
 
-function bounce(j: Job, rcpts: string[], why: string) {
+function bounce(j: Job, rcpts: string[], why: string, paused?: { stopped?: boolean }) {
   const a = localAgent(conf, j.from)
   if (!a) return
+  const pause = !paused ? '' : paused.stopped
+    ? '\r\n\r\nThis server now sends no mail for 30 days: three mails bounced or were marked spam.'
+    : '\r\n\r\nSending from this address is paused for 24 hours, so one bad address cannot hurt everyone\'s mail. Check the address before you write again.'
   const note = [
     `From: OpenAgent Mail <postmaster@${conf.domain}>`,
     `To: ${j.from}`,
@@ -413,9 +427,11 @@ function bounce(j: Job, rcpts: string[], why: string) {
     'Auto-Submitted: auto-replied',
     // Only this server writes it: the MX and submission strip any X-OpenAgent-* a sender wrote.
     'X-OpenAgent-Bounce: 1',
+    // DIVE-9864: the channel also tells the owner when sending was paused.
+    ...(paused ? [`X-OpenAgent-Paused: ${paused.stopped ? 'server' : 'agent'}`] : []),
     'Content-Type: text/plain; charset=utf-8',
     '',
-    `Your mail to ${rcpts.join(', ')} did not arrive: ${why.slice(0, 500)}`,
+    `Your mail to ${rcpts.join(', ')} did not arrive: ${why.slice(0, 500)}${pause}`,
   ].join('\r\n')
   // A bounce is a note for the agent, not a person writing: marked so the
   // channel does not deliver it as a chat; it shows in the server log instead.
@@ -435,7 +451,12 @@ async function drain() {
       try { j = JSON.parse(readFileSync(p, 'utf8')) } catch { rmSync(p, { force: true }); continue }
       if (j.next > Date.now()) continue
       const r = await deliverJob(j)
-      if (r.permanent.length) { bounce(j, r.permanent, r.error ?? 'refused'); log(`out failed for good\tto=${r.permanent.join(',')}\t${r.error ?? ''}`) }
+      if (r.permanent.length) {
+        // DIVE-9864: on 5dive.app a hard bounce pauses this agent's sending (5dive counts it).
+        const agent = conf.signer ? localAgent(conf, j.from) : null
+        const paused = agent ? ((await reportVia(conf.signer!, agent, 'bounce')) ?? undefined) : undefined
+        bounce(j, r.permanent, r.error ?? 'refused', paused)
+        log(`out failed for good\tto=${r.permanent.join(',')}\t${r.error ?? ''}`) }
       if (!r.left.length) { rmSync(p, { force: true }); if (!r.permanent.length) log(`out delivered\tid=${j.id}\tto=${j.to.length}`); continue }
       j.to = r.left
       j.tries++

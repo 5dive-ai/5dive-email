@@ -148,6 +148,13 @@ for d in wavy-bloom.5dive.com 5dive.com x.5dive.ai 5dive.app WAVY-BLOOM.5dive.CO
 done
 run server setup --domain=not5dive.com --relay=resend
 [[ $RC == 6 ]] && ok "O2 a look-alike (not5dive.com) is not ours: setup goes on" || bad "O2 lookalike" "$RC $OUT"
+# DIVE-9864: the one exception is the box's own <name>.5dive.app, signed by 5dive (--5dive-app).
+printf 'NAME=great-flint.5dive.app\n' >"$W/app-name"; printf 'https://api.example.com\n' >"$W/api-base"; printf 'CONNECTORD_TOKEN=t\n' >"$W/conn.env"
+EMAIL_APP_NAME_FILE="$W/app-name" EMAIL_API_BASE_FILE="$W/api-base" EMAIL_CONNECTORD_ENV="$W/conn.env" run server setup --5dive-app
+[[ $RC != 3 && "$OUT" != *"5dive's own domain"* ]] && ok "O3 setup --5dive-app on great-flint.5dive.app goes past the 5dive-domain refusal" || bad "O3 5dive-app" "$RC $OUT"
+run server setup --domain=great-flint.5dive.app --relay=resend
+[[ $RC == 3 && "$OUT" == *"great-flint.5dive.app is 5dive's own domain"* ]] && ok "O4 the same name as a plain --domain (no 5dive signing) is still refused" || bad "O4 plain app" "$RC $OUT"
+rm -f "$W/etc/server.json"
 
 echo "can this box send? (port 25 out, DIVE-8347)"
 greeter() {  # <name> <greeting>: start a fake mail server, its port in $GPORT
@@ -251,6 +258,9 @@ EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
 EMAIL_SEND_PROBE_HOSTS=$OPEN run server setup
 [[ $RC == 3 && "$OUT" == *"wavy-bloom.5dive.com is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain."* && "$OUT" != *"Installing"* ]] \
   && ok "P9f re-running setup on such a box (domain from its config) is refused in the same words" || bad "P9f ours rerun" "$RC $OUT"
+jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.example.com", token_file:"/x"}' "$W/server.json.keep" >"$W/etc/server.json"
+EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
+[[ "$OUT" == *"sending:    signed by 5dive"* && "$OUT" != *"5dive's domain, connect"* ]] && ok "P9g a box on its own 5dive.app name, signed by 5dive: status says it sends (DIVE-9864)" || bad "P9g signer status" "$RC $OUT"
 cp "$W/server.json.keep" "$W/etc/server.json"
 
 echo "the installed mail server follows the plugin (DIVE-9825)"

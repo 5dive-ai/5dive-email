@@ -40,6 +40,8 @@ export type Config = {
   free_domains?: string[]
   /** Mails a day, all recipients counted once per mail (default 50). */
   daily_cap?: number
+  /** DIVE-9864: the address is the box's <name>.5dive.app and 5dive signs its outside mail (set by bin/email). */
+  signed_by_5dive?: boolean
   poll_seconds?: number
   /** DIVE-8407: a Microsoft 365 / Outlook mailbox, signed in through the firm's own Microsoft app (msauth.ts). */
   oauth?: OAuth
@@ -113,6 +115,9 @@ export const isOurDomain = (d: string) => {
   const x = String(d ?? '').trim().toLowerCase().replace(/\.$/, '')
   return OUR_DOMAINS.some(o => x === o || x.endsWith(`.${o}`))
 }
+/** DIVE-9864: a box's own <name>.5dive.app (exactly one label under 5dive.app). 5dive signs
+ *  its mail centrally (d=5dive.app, aligned), so it passes DMARC; the box holds no key. */
+export const isBoxAppName = (d: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.5dive\.app$/.test(String(d ?? '').trim().toLowerCase().replace(/\.$/, ''))
 export const ourDomainText = (d: string) =>
   `${d} is 5dive's own domain, so mail from it is refused. Connect your own mailbox (Gmail or Outlook) or your firm's domain.`
 export const dnsMissingText = (d: string) =>
@@ -132,7 +137,9 @@ export function dkimTxtCarries(records: string[][], pubB64: string): boolean {
 /** Why this box's own server must not send to outside addresses from `domain`, or null when it may.
  *  `dkimNotNeeded`: a relay authenticates the mail (its own DKIM, or SPF), or the box is office-only
  *  (mail stays on the office network, where no DMARC check stands between): only our domains are refused. */
-export function outsideSendBlock(o: { domain: string; dkimNotNeeded: boolean; dkimTxt: string[][] | null; pubB64: string | null }): string | null {
+export function outsideSendBlock(o: { domain: string; dkimNotNeeded: boolean; dkimTxt: string[][] | null; pubB64: string | null; signedBy5dive?: boolean }): string | null {
+  // DIVE-9864: the one exception. 5dive signs each mail (and counts it) at submission.
+  if (o.signedBy5dive && isBoxAppName(o.domain)) return null
   if (isOurDomain(o.domain)) return ourDomainText(o.domain)
   if (o.dkimNotNeeded) return null
   if (!o.pubB64 || !o.dkimTxt || !dkimTxtCarries(o.dkimTxt, o.pubB64)) return dnsMissingText(o.domain)
@@ -722,4 +729,95 @@ export function doorSlotFree(s: State, now = Date.now(), every = DOOR_EVERY_MS):
   if (!s.door_carded_at) return true
   if (s.door_answered_at && s.door_answered_at >= s.door_carded_at) return true
   return now - Date.parse(s.door_carded_at) >= every
+}
+
+// ── DIVE-9864: <agent>@<name>.5dive.app, signed by 5dive ─────────────────────
+// On a 5dive.app address the box holds no signing key: it asks the 5dive API
+// for one DKIM-Signature per mail (POST /server/mail/sign), and the API counts
+// first (20 a day per agent, 100 per server, one recipient per mail). Only the
+// header block and a hash of the body leave the box, never the body. Why the
+// API and not the box: 5dive-api src/lib/agent-mail.ts.
+export type Signer = { api: string; token_file: string }
+export type Signed = { ok: true; raw: Buffer } | { ok: false; code: number; why: string }
+
+/** The header block (no trailing blank line) and the body of a raw mail. */
+export function splitMail(raw: Buffer): { head: string; body: Buffer } {
+  const i = raw.indexOf('\r\n\r\n')
+  if (i >= 0) return { head: raw.subarray(0, i).toString('utf8'), body: raw.subarray(i + 4) }
+  const j = raw.indexOf('\n\n')
+  if (j >= 0) return { head: raw.subarray(0, j).toString('utf8'), body: raw.subarray(j + 2) }
+  return { head: raw.toString('utf8'), body: Buffer.alloc(0) }
+}
+
+/** base64 SHA-256 of the body under RFC 6376 §3.4.4 relaxed canonicalization. */
+export function relaxedBodyHash(body: Buffer): string {
+  const lines = body.toString('latin1').replace(/\r?\n/g, '\r\n').split('\r\n').map(l => l.replace(/[ \t]+/g, ' ').replace(/ $/, ''))
+  while (lines.length && lines[lines.length - 1] === '') lines.pop()
+  const canon = lines.length ? lines.join('\r\n') + '\r\n' : ''
+  return createHash('sha256').update(Buffer.from(canon, 'latin1')).digest('base64')
+}
+
+function signerAuth(s: Signer): string | null {
+  try {
+    const t = /^CONNECTORD_TOKEN=(.+)$/m.exec(readFileSync(s.token_file, 'utf8'))?.[1]?.trim().replace(/^["']|["']$/g, '')
+    return t ? `Bearer ${t}` : null
+  } catch {
+    return null
+  }
+}
+
+/** The API's refusals, in words the agent can act on. */
+export function signerWhy(error: string, why: string | undefined): string {
+  switch (error) {
+    case 'cap': return `${why ?? 'the daily limit is reached'}. Sending opens again after midnight UTC.`
+    case 'paused': return why ?? 'a mail bounced, so sending is paused for a day.'
+    case 'stopped': return 'this server sends no mail for 30 days: three mails bounced or were marked spam.'
+    case 'receive_only': return why === 'self_hosted' || why === 'not_hetzner'
+      ? 'this server can receive mail at its 5dive.app address but not send yet.'
+      : `this server cannot send yet (${why ?? 'not ready'}).`
+    case 'signed_before': return 'this exact mail was sent already.'
+    case 'bad_mail': return `5dive refused to sign it: ${why ?? 'bad mail'}.`
+    default: return 'the 5dive service that signs mail did not answer; try again in a few minutes.'
+  }
+}
+
+/** Ask 5dive to sign one mail; the mail with the signature on top, or why not (an SMTP code: 4xx try later, 5xx never). */
+export async function signVia(s: Signer, agent: string, to: string, raw: Buffer, f: typeof fetch = fetch): Promise<Signed> {
+  const auth = signerAuth(s)
+  if (!auth) return { ok: false, code: 451, why: 'this server is not linked to 5dive (no box token), so its 5dive.app mail cannot be signed.' }
+  const { head, body } = splitMail(raw)
+  let res: Response
+  try {
+    res = await f(`${s.api.replace(/\/+$/, '')}/server/mail/sign`, {
+      method: 'POST',
+      headers: { authorization: auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent, to, headers: head, bodyHash: relaxedBodyHash(body) }),
+      signal: AbortSignal.timeout(20_000),
+    })
+  } catch {
+    return { ok: false, code: 451, why: signerWhy('unavailable', undefined) }
+  }
+  const j = (await res.json().catch(() => ({}))) as { signature?: string; error?: string; why?: string }
+  if (res.ok && typeof j.signature === 'string' && /^DKIM-Signature: /.test(j.signature) && !/[\r\n]/.test(j.signature)) {
+    return { ok: true, raw: Buffer.concat([Buffer.from(j.signature + '\r\n'), raw]) }
+  }
+  const code = res.status === 429 || res.status === 503 || res.status === 423 ? 451 : 550
+  return { ok: false, code, why: signerWhy(j.error ?? 'unavailable', j.why) }
+}
+
+/** Tell 5dive a mail of this agent bounced: it pauses the agent's sending a day. Best effort. */
+export async function reportVia(s: Signer, agent: string, kind: 'bounce' | 'complaint', f: typeof fetch = fetch): Promise<{ paused_hours?: number; stopped?: boolean } | null> {
+  const auth = signerAuth(s)
+  if (!auth) return null
+  try {
+    const res = await f(`${s.api.replace(/\/+$/, '')}/server/mail/report`, {
+      method: 'POST',
+      headers: { authorization: auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent, kind }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    return res.ok ? ((await res.json()) as { paused_hours?: number; stopped?: boolean }) : null
+  } catch {
+    return null
+  }
 }
