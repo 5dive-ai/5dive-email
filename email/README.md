@@ -89,6 +89,14 @@ The doors, on by default:
 - A first mail FROM someone unknown is held on the server. The agent does not
   see it until the owner taps Allow; No deletes it, and that sender's later mail
   is dropped too. Switch it off per agent: `sudo 5dive email gate mike inbound off`.
+- Signing up on a site (DIVE-9887): the agent first opens a short window,
+  `5dive email expect mike github.com` (30 minutes, `--minutes=` up to 120; the
+  agent may run it itself, or use its expect_mail tool). A mail from that site
+  or a subdomain of it, whose sender is confirmed (SPF, DKIM or DMARC), inside
+  the window, skips the hold. Spam, virus and phishing checks still run first.
+  The agent sees only its subject, its code and its links on that site, never
+  its text. Anything else from a stranger is held as before; a public mailbox
+  provider (gmail.com, outlook.com…) or a 5dive domain cannot be expected.
 - A first mail TO an address that never wrote to the agent waits for the
   owner's tap (Allow / No). Switch it off: `sudo 5dive email gate mike off`.
 - Neither asks about colleagues on the agent's own domain, or anyone on the

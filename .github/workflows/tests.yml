@@ -36,6 +36,8 @@ jobs:
         run: bun test tests/dive9474.test.ts
       - name: 5dive.app mail is signed by 5dive (DIVE-9864)
         run: bun test tests/dive9864.test.ts
+      - name: a sign-up mail the agent expects skips the hold, as code and links only (DIVE-9887)
+        run: bun test tests/dive9887.test.ts
       - name: the Codex entry points the manifest names exist
         run: jq -r '.fivedive.channel | select(.harnesses | index("codex")) | .codex_adapter, .codex_hook' email/.claude-plugin/plugin.json | while read -r f; do test -f "email/$f" || { echo "missing email/$f"; exit 1; }; done
       - name: cli

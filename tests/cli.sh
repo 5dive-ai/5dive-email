@@ -97,6 +97,34 @@ run connect max --provider=google
 [[ "$(jq -c '[.approve_inbound,(.allowed|length)]' "$CFG")" == '[false,2]' ]] && ok "G6 a re-run of connect keeps the inbound switch and the list" || bad "G6 keep" "$(cat "$CFG")"
 run allow max @example.org --remove
 [[ $RC == 0 && "$(jq -c '.allowed' "$CFG")" == "[\"$B\"]" ]] && ok "G7 allow --remove takes one off" || bad "G7 remove" "$RC $OUT $(cat "$CFG")"
+
+echo "  DIVE-9887: expecting mail from a site"
+EXP="$(dirname "$CFG")/expect.json"
+rm -f "$EXP"
+run expect max Example.org --minutes=45
+W1=$(jq -r '.windows[0] | [.domain, ((.until|fromdateiso8601) - (.opened|fromdateiso8601))] | @tsv' "$EXP" 2>/dev/null)
+[[ $RC == 0 && "$W1" == "example.org	2700" && "$OUT" == *"expecting mail from example.org"* && "$(stat -c %a "$EXP")" == 600 && "$(stat -c %U "$EXP")" == "$(stat -c %U "$CFG")" ]] \
+  && ok "X1 expect opens a 45-minute window on the site's domain, the agent's own 0600 file" || bad "X1 expect" "$RC $OUT $(cat "$EXP" 2>/dev/null)"
+run expect max example.org
+[[ $RC == 0 && "$(jq '.windows | length' "$EXP")" == 1 && "$(jq -r '.windows[0] | ((.until|fromdateiso8601) - (.opened|fromdateiso8601))' "$EXP")" == 1800 ]] \
+  && ok "X2 the same site again re-opens its one window (default 30 minutes), no duplicate" || bad "X2 reopen" "$RC $OUT $(cat "$EXP")"
+run expect max outlook.com;       R1="$RC $OUT"
+run expect max mail.great-flint.5dive.app; R2="$RC $OUT"
+run expect max co.uk;             R3="$RC $OUT"
+run expect max example.org --minutes=121; R4="$RC $OUT"
+run expect max example.org --minutes=0;   R5="$RC $OUT"
+[[ "$R1" == 3*"public mailbox provider"* && "$R2" == 3*"5dive's own domain"* && "$R3" == 3*"country ending"* &&  "$R4" == 3*"1 to 120"* && "$R5" == 3*"1 to 120"* && "$(jq '.windows | length' "$EXP")" == 1 ]] \
+  && ok "X3 refused: a public mailbox provider, a 5dive domain, a bare country ending, 0 or over 120 minutes; nothing added" || bad "X3 refusals" "$R1 | $R2 | $R3 | $R4 | $R5"
+for d in a b c d; do run expect max "$d.example.net"; done
+run expect max e.example.net
+[[ $RC == 3 && "$OUT" == *"5 windows are open already"* && "$(jq '.windows | length' "$EXP")" == 5 ]] && ok "X4 at most 5 windows open at once" || bad "X4 cap" "$RC $OUT"
+jq '.windows |= map(if .domain == "example.org" then .until = "2000-01-01T00:00:00Z" else . end)' "$EXP" >"$EXP.t" && mv "$EXP.t" "$EXP"
+run expect max e.example.net
+[[ $RC == 0 && "$(jq -c '[.windows[].domain] | index("example.org")' "$EXP")" == null && "$(jq '.windows | length' "$EXP")" == 5 ]] && ok "X5 a closed window is swept, freeing its place" || bad "X5 sweep" "$RC $OUT $(cat "$EXP")"
+rm -f "$EXP"
+OUT=$(EMAIL_AGENT_USER=agent-someone-else bash "$BIN" expect max example.org 2>&1); RC=$?
+[[ $RC == 0 ]] && ok "X6 root may open a window for any agent" || bad "X6 root" "$RC $OUT"
+rm -f "$EXP"
 run gate max inbound on
 run gate max sender off
 [[ $RC == 0 && "$(jq -r .check_sender "$CFG")" == false && "$OUT" == *"faked colleague"* ]] && ok "G8 gate sender off writes check_sender:false and says what it opens" || bad "G8 sender off" "$RC $OUT"
