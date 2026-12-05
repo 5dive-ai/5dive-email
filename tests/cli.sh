@@ -45,6 +45,10 @@ export EMAIL_MAIL_ETC="$W/etc" EMAIL_MAIL_SPOOL="$W/spool" FIVE_LOCAL_ONLY_FILE=
 # EMAIL_NO_FILTERS: setup must not apt-get rspamd/ClamAV onto the runner (DIVE-8405).
 export EMAIL_NO_FILTERS=1
 export EMAIL_SEND_PROBE_HOSTS="127.0.0.1:1" EMAIL_SEND_PROBE_TIMEOUT=1 EMAIL_MAIL_OPT="$W/blocker/opt"
+# DIVE-9970: setup asks who holds port 25; here nobody (the runner's own port 25
+# is not the box's). Its own arms are tests/dive9970.sh.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$W/ss"; chmod +x "$W/ss"
+export EMAIL_SS="$W/ss" EMAIL_SYSTEMD_DIR="$W/systemd" EMAIL_UFW=false
 CFG="$W/home/agent-max/.claude/channels/email/config.json"
 run() { : >"$STUB_LOG"; OUT=$(bash "$BIN" "$@" 2>&1); RC=$?; }
 
@@ -314,6 +318,10 @@ EMAIL_SEND_PROBE_HOSTS=$OPEN run server status
 cp "$W/server.json.keep" "$W/etc/server.json"
 
 echo "setup --5dive-app --if-needed: the nightly run and a new agent (DIVE-9924)"
+# DIVE-9970: "already on" also means the mail server takes mail: a stand-in greets on its port.
+greeter oamail "220 great-flint.5dive.app ESMTP OpenAgent Mail"
+mkdir -p "$W/systemd/5dive-mail.service.d"
+printf '[Service]\nEnvironment=OAMAIL_MX_PORT=%s\nEnvironment=OAMAIL_MX_HOST=127.0.0.1\n' "$GPORT" >"$W/systemd/5dive-mail.service.d/t.conf"
 cp "$W/etc/server.json" "$W/server.json.keep2"; cp "$CFG" "$W/cfg.keep2"
 jq '.domain = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.5dive.com", token_file:"/x"}' "$W/server.json.keep2" >"$W/etc/server.json"
 printf '#!/usr/bin/env bash\necho "$*" >>"%s"\nexit 0\n' "$W/ctl2.log" >"$W/systemctl2"; chmod +x "$W/systemctl2"
@@ -337,6 +345,7 @@ printf '#!/usr/bin/env bash\n[[ "$1" == is-active ]] && exit 3\nexit 0\n' >"$W/s
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl3" cloud run server setup --5dive-app --if-needed
 [[ "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "N9 the mail server is not running: --if-needed does the whole setup" || bad "N9 not running" "$RC $OUT"
 cp "$W/server.json.keep2" "$W/etc/server.json"; cp "$W/cfg.keep2" "$CFG"
+rm -rf "$W/systemd/5dive-mail.service.d"
 
 echo "the installed mail server follows the plugin (DIVE-9825)"
 mkdir -p "$W/opt"; echo '// old' >"$W/opt/mailserver.ts"; cp "$ROOT/email/mail.ts" "$W/opt/mail.ts"
