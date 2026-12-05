@@ -108,3 +108,25 @@ describe("the box's own 5dive.app name is the one exception to DIVE-9825", () =>
     for (const d of ['5dive.app', 'a.b.5dive.app', 'x.5dive.com', 'x5dive.app', 'evil.com']) expect(isBoxAppName(d)).toBe(false)
   })
 })
+
+// OINOA-96: a partner's box is <name>.<partner mail domain> (OINOA: oinoa.me), signed by the same
+// API (d=oinoa.me). Its outside mail goes once signed; nothing the agent or the client reads names 5dive.
+describe("OINOA-96: a partner's mail domain, signed centrally", () => {
+  const none = { dkimNotNeeded: false, dkimTxt: null, pubB64: null }
+  test('signed: <name>.oinoa.me may send outside with no key on the box', () => {
+    expect(outsideSendBlock({ domain: 'even-branch.oinoa.me', ...none, signedBy5dive: true })).toBeNull()
+  })
+  test('not signed: it needs its own DKIM record, as any domain of a client', () => {
+    expect(outsideSendBlock({ domain: 'even-branch.oinoa.me', ...none })).toContain('DNS records for even-branch.oinoa.me')
+  })
+  test("the signer's words name no platform", () => {
+    for (const e of ['cap', 'pace', 'paused', 'stopped', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable'])
+      for (const why of [undefined, 'not_hetzner', 'self_hosted'])
+        expect(signerWhy(e, why)).not.toMatch(/5dive/i)
+  })
+  test('no box token: refused in words that name no platform', async () => {
+    const r = await signVia({ api: 'https://api.example.com', token_file: '/nonexistent/conn.env' }, 'maya', 'a@example.com', Buffer.from('From: maya@even-branch.oinoa.me\r\n\r\nhi\r\n'), (async () => { throw new Error('no call expected') }) as unknown as typeof fetch)
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.why).not.toMatch(/5dive/i)
+  })
+})

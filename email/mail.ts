@@ -139,7 +139,9 @@ export function dkimTxtCarries(records: string[][], pubB64: string): boolean {
  *  (mail stays on the office network, where no DMARC check stands between): only our domains are refused. */
 export function outsideSendBlock(o: { domain: string; dkimNotNeeded: boolean; dkimTxt: string[][] | null; pubB64: string | null; signedBy5dive?: boolean }): string | null {
   // DIVE-9864: the one exception. 5dive signs each mail (and counts it) at submission.
-  if (o.signedBy5dive && isBoxAppName(o.domain)) return null
+  // OINOA-96: so does a partner's box on the partner's mail domain (<name>.oinoa.me): the
+  // signer is the API, which signs only the box's own name; never one of 5dive's other domains.
+  if (o.signedBy5dive && (isBoxAppName(o.domain) || !isOurDomain(o.domain))) return null
   if (isOurDomain(o.domain)) return ourDomainText(o.domain)
   if (o.dkimNotNeeded) return null
   if (!o.pubB64 || !o.dkimTxt || !dkimTxtCarries(o.dkimTxt, o.pubB64)) return dnsMissingText(o.domain)
@@ -766,7 +768,7 @@ function signerAuth(s: Signer): string | null {
   }
 }
 
-/** The API's refusals, in words the agent can act on. */
+/** The API's refusals, in words the agent can act on. OINOA-96: they name no platform (a partner's client reads them). */
 export function signerWhy(error: string, why: string | undefined): string {
   switch (error) {
     case 'cap': return `${why ?? 'the daily limit is reached'}. Sending opens again after midnight UTC.`
@@ -775,18 +777,18 @@ export function signerWhy(error: string, why: string | undefined): string {
     case 'paused': return why ?? 'a mail bounced, so sending is paused for a day.'
     case 'stopped': return 'this server sends no mail for 30 days: three mails bounced or were marked spam.'
     case 'receive_only': return why === 'self_hosted' || why === 'not_hetzner'
-      ? 'this server can receive mail at its 5dive.app address but not send yet.'
+      ? 'this server can receive mail at its own address but not send yet.'
       : `this server cannot send yet (${why ?? 'not ready'}).`
     case 'signed_before': return 'this exact mail was sent already.'
-    case 'bad_mail': return `5dive refused to sign it: ${why ?? 'bad mail'}.`
-    default: return 'the 5dive service that signs mail did not answer; try again in a few minutes.'
+    case 'bad_mail': return `the signing service refused it: ${why ?? 'bad mail'}.`
+    default: return 'the service that signs this server\'s mail did not answer; try again in a few minutes.'
   }
 }
 
 /** Ask 5dive to sign one mail; the mail with the signature on top, or why not (an SMTP code: 4xx try later, 5xx never). */
 export async function signVia(s: Signer, agent: string, to: string, raw: Buffer, f: typeof fetch = fetch): Promise<Signed> {
   const auth = signerAuth(s)
-  if (!auth) return { ok: false, code: 451, why: 'this server is not linked to 5dive (no box token), so its 5dive.app mail cannot be signed.' }
+  if (!auth) return { ok: false, code: 451, why: 'this server is not linked to its account (no box token), so its mail cannot be signed.' }
   const { head, body } = splitMail(raw)
   let res: Response
   try {
