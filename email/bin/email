@@ -204,19 +204,34 @@ _agent_doc() {  # <agent> <type>
     *) printf '%s/agent-%s/.claude/CLAUDE.md' "$HOME_ROOT" "$1" ;;
   esac
 }
-_note_strip() {  # <file>: the file without our block
-  awk -v b="$NOTE_BEGIN" -v e="$NOTE_END" '$0 == b { skip = 1; next } skip && $0 == e { skip = 0; next } !skip' "$1"
+_note_strip() {  # stdin -> stdout, without our block
+  awk -v b="$NOTE_BEGIN" -v e="$NOTE_END" '$0 == b { skip = 1; next } skip && $0 == e { skip = 0; next } !skip'
+}
+# The agent owns its home, so root never reads or writes a file there itself:
+# a link the agent planted (CLAUDE.md -> /etc/sudoers, ~/.codex -> /etc) would
+# carry a root write through it. The agent's own user does both, and reaches
+# only what the agent could already touch. A linked file is not touched at all.
+_as_agent() {  # <user> <cmd...>
+  local user="$1"; shift
+  if [[ $EUID -eq 0 && "$user" != root ]]; then runuser -u "$user" -- "$@"; else "$@"; fi
+}
+_note_linked() {  # <file>: a link (to anything) is left as it is, with a warning
+  [[ -L "$1" ]] || return 1
+  warn "not changing $1: it is a link, not the agent's own file"
 }
 _agent_note() {  # <agent> <address> <info json>
-  local agent="$1" address="$2" type md user how tmp
+  local agent="$1" address="$2" type md user how tmp rest=""
   type=$(jq -r '.type // "claude"' <<<"$3" 2>/dev/null || echo claude)
   md=$(_agent_doc "$agent" "$type"); user=$(_agent_user "$agent")
+  _note_linked "$md" && return 0
   if [[ "$type" == codex ]]; then
     how="A mail to it comes to you as a turn that starts with [email]. Your answer to that turn is mailed back, in the same thread, from this address. You cannot start a new email yourself yet: ask your owner to."
   else
     how="A mail to it comes to you here as a chat (source \"email\"). Answer with the email reply tool; start a new email with its send tool."
   fi
-  local rest=""; [[ -f "$md" ]] && rest=$(_note_strip "$md")
+  if [[ -f "$md" ]] && ! rest=$(_as_agent "$user" cat -- "$md" | _note_strip); then
+    warn "could not read $md as $user: $agent is not told its address"; return 0
+  fi
   tmp=$(mktemp)
   { [[ -n "${rest//[[:space:]]/}" ]] && printf '%s\n\n' "$rest"
     printf '%s\n' "$NOTE_BEGIN" "## Your email address" \
@@ -224,19 +239,22 @@ _agent_note() {  # <agent> <address> <info json>
       "$how" \
       "A first mail from someone new may wait for your owner's OK before you see it." "$NOTE_END"
   } >"$tmp"
-  if [[ -f "$md" ]]; then
-    cat "$tmp" >"$md"   # in place: the file keeps its owner and mode
-  else
-    install -d -o "$user" -g "$(id -gn "$user")" -m 700 "$(dirname "$md")"
-    install -o "$user" -g "$(id -gn "$user")" -m 644 "$tmp" "$md"
+  # In place, as the agent: an existing file keeps its owner and mode; a new one is 644.
+  if ! _as_agent "$user" sh -c 'umask 022; mkdir -p -m 700 "$(dirname "$1")" && cat >"$1"' _ "$md" <"$tmp"; then
+    warn "could not write $agent's address into $md"
   fi
   rm -f "$tmp"
 }
 _agent_note_off() {  # <agent>: from whichever file holds it
-  local md tmp
+  local md tmp user; user=$(_agent_user "$1")
   for md in "$(_agent_doc "$1" claude)" "$(_agent_doc "$1" codex)"; do
-    [[ -f "$md" ]] && grep -qxF "$NOTE_BEGIN" "$md" || continue
-    tmp=$(mktemp); _note_strip "$md" >"$tmp"; cat "$tmp" >"$md"; rm -f "$tmp"
+    [[ -e "$md" || -L "$md" ]] || continue
+    _note_linked "$md" && continue
+    _as_agent "$user" grep -qxF -- "$NOTE_BEGIN" "$md" 2>/dev/null || continue
+    tmp=$(mktemp)
+    _as_agent "$user" cat -- "$md" | _note_strip >"$tmp" \
+      && _as_agent "$user" sh -c 'cat >"$1"' _ "$md" <"$tmp" || warn "could not take the address out of $md"
+    rm -f "$tmp"
   done
 }
 

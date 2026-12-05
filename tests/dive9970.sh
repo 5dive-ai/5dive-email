@@ -11,7 +11,7 @@ set -uo pipefail
 [[ $EUID -eq 0 ]] || { echo "run as root: sudo bash $0" >&2; exit 2; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/email/bin/email"
-W=$(mktemp -d); PIDS=()
+W=$(mktemp -d); chmod 755 "$W"; PIDS=()  # the agent user walks into it (its own files are written as it)
 trap '(( ${#PIDS[@]} )) && kill "${PIDS[@]}" 2>/dev/null; rm -rf "$W"' EXIT
 PASS=0 FAIL=0
 ok()  { PASS=$((PASS + 1)); echo "  ok   $1"; }
@@ -180,6 +180,20 @@ _strip "$COD"
 SS_LINE="$SS_POSTFIX" STUB_AGENTS="bo" EMAIL_MX_BEHIND_PORT=$GPORT run server setup --5dive-app --if-needed
 [[ $RC == 0 && "$OUT" == *"0 agent(s) got an address now, 1 had one already"* && "$OUT" != *"Installing"* ]] && grep -q "Your own email address is bo@$D" "$COD" \
   && ok "N6 the nightly --if-needed tells an agent that already had an address (no reinstall)" || bad "N6 backfill" "$RC $OUT $(cat "$COD")"
+
+# An agent (say, talked into it by a mail) points its CLAUDE.md at a file only
+# root may write. Neither connect nor disconnect may write through that link.
+VICTIM="$W/victim"
+printf 'root:only\n<!-- 5dive:email-address:begin -->\nold\n<!-- 5dive:email-address:end -->\n' >"$VICTIM"
+chown root:root "$VICTIM"; chmod 644 "$VICTIM"; cp -p "$VICTIM" "$W/victim.orig"
+mv "$CLA" "$CLA.real"; ln -s "$VICTIM" "$CLA"
+run connect max --self-hosted; L_RC1=$RC; L_OUT1=$OUT
+run disconnect max; L_RC2=$RC; L_OUT2=$OUT
+[[ $L_RC1 == 0 && $L_RC2 == 0 && -L "$CLA" ]] && cmp -s "$VICTIM" "$W/victim.orig" \
+  && [[ "$(stat -c '%U %a' "$VICTIM")" == "root 644" && "$L_OUT1" == *"is a link"* && "$L_OUT2" == *"is a link"* ]] \
+  && ok "L1 CLAUDE.md is a link to a root-owned file: connect and disconnect leave that file byte-identical and the link alone" \
+  || bad "L1 link" "$L_RC1 $L_RC2 $L_OUT1 $L_OUT2 $(ls -l "$CLA"; diff "$W/victim.orig" "$VICTIM")"
+rm -f "$CLA"; mv "$CLA.real" "$CLA"
 
 echo "receiving: down is never reported as done"
 printf 'down\t127.0.0.1:2525\tanother program already holds port 2525\n' >"$W/spool/mx.state"
