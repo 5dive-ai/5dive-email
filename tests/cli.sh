@@ -199,13 +199,27 @@ CURL_ANSWER='{"domain":"great-flint.5dive.app","sending":"ok"}' cloud run server
   && grep -qF -- "-H authorization: Bearer t https://api.5dive.com/server/mail" "$W/curl.log" \
   && ok "N1 setup --5dive-app with neither file: asks 5dive's API (the default) for the name, as the box, and goes on to install" || bad "N1 cloud setup" "$RC $OUT $(cat "$W/curl.log")"
 CURL_ANSWER='{"domain":null,"sending":"no_name"}' cloud run server setup --5dive-app
-[[ $RC == 4 && "$OUT" == *"this server has no 5dive.app name yet"* && ! -e "$W/etc/server.json" ]] && ok "N2 5dive gives no name: exit 4 in words, never a silent exit 2" || bad "N2 no name" "$RC $OUT"
+[[ $RC == 4 && "$OUT" == *"this server has no mail address name yet"* && ! -e "$W/etc/server.json" ]] && ok "N2 5dive gives no name: exit 4 in words, never a silent exit 2" || bad "N2 no name" "$RC $OUT"
 CURL_ANSWER=down cloud run server setup --5dive-app
-[[ $RC == 4 && "$OUT" == *"no 5dive.app name yet"* ]] && ok "N3 the API does not answer and no name file: the same plain refusal" || bad "N3 api down" "$RC $OUT"
+[[ $RC == 4 && "$OUT" == *"no mail address name yet"* ]] && ok "N3 the API does not answer and no name file: the same plain refusal" || bad "N3 api down" "$RC $OUT"
 CURL_ANSWER=down EMAIL_CURL="$W/curl" EMAIL_APP_NAME_FILE="$W/app-name" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/conn.env" run server setup --5dive-app
 [[ $RC != 2 && $RC != 4 && "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "N4 a self-hosted box's name file still works when the API is down" || bad "N4 name file" "$RC $OUT"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' EMAIL_CURL="$W/curl" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/none/conn.env" run server setup --5dive-app
-[[ $RC == 4 && "$OUT" == *"not linked to 5dive"* ]] && ok "N5 no box token: not linked, in words" || bad "N5 no token" "$RC $OUT"
+[[ $RC == 4 && "$OUT" == *"not linked to its account"* && "$OUT" != *5dive* ]] && ok "N5 no box token: not linked, in words that name no platform" || bad "N5 no token" "$RC $OUT"
+# Partner mail: a partner's box is named under the partner's mail domain, by the API only.
+rm -f "$W/etc/server.json"
+CURL_ANSWER='{"domain":"calm-lake.mail.example","sending":"ok"}' cloud run server setup --5dive-app
+[[ $RC != 2 && $RC != 4 && "$OUT" == *"Installing OpenAgent Mail"* && "$OUT" != *"no mail address name"* ]] \
+  && ok "Q1 the API names a partner box <name>.mail.example: setup takes it and goes on to install" || bad "Q1 partner domain" "$RC $OUT"
+[[ "$OUT" != *5dive.app* ]] && ok "Q2 the partner box's setup words never name 5dive.app" || bad "Q2 words" "$OUT"
+rm -f "$W/etc/server.json"
+for d in wavy-bloom.5dive.com x.5dive.ai mail.example '-x.mail.example' 'a.b..me'; do
+  CURL_ANSWER="{\"domain\":\"$d\"}" cloud run server setup --5dive-app
+  [[ $RC == 4 && "$OUT" == *"no mail address name yet"* && ! -e "$W/etc/server.json" ]] && ok "Q3 the API's '$d' is refused (5dive's other domains, a bare domain, a bad name)" || bad "Q3 $d" "$RC $OUT"
+done
+printf 'NAME=calm-lake.mail.example\n' >"$W/app-name2"
+CURL_ANSWER=down EMAIL_CURL="$W/curl" EMAIL_APP_NAME_FILE="$W/app-name2" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/conn.env" run server setup --5dive-app
+[[ $RC == 4 && ! -e "$W/etc/server.json" ]] && ok "Q4 a partner name from the name file (not the API) is refused" || bad "Q4 name file" "$RC $OUT"
 run server setup --domain=example.com --if-needed
 [[ $RC == 2 && "$OUT" == *"--if-needed goes with --5dive-app"* ]] && ok "N6 --if-needed alone is refused" || bad "N6 if-needed alone" "$RC $OUT"
 rm -f "$W/etc/server.json"

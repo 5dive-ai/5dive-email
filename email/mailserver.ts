@@ -327,7 +327,7 @@ const sub = new SMTPServer({
       // DIVE-9864: on 5dive.app every outside mail is signed by 5dive, one
       // recipient per mail, and refused here (the agent sees why) when 5dive says no.
       if (conf.signer && away.length) {
-        if (away.length > 1 || local.length) return cb(Object.assign(new Error('on a 5dive.app address a mail goes to one person: send one mail per recipient'), { responseCode: 550 }))
+        if (away.length > 1 || local.length) return cb(Object.assign(new Error('from this address a mail goes to one person: send one mail per recipient'), { responseCode: 550 }))
         const sg = await signVia(conf.signer, s.user, away[0], clean)
         if (!sg.ok) { log(`out refused by 5dive\tagent=${s.user}\t${sg.why}`); return cb(Object.assign(new Error(sg.why), { responseCode: sg.code })) }
         clean = sg.raw
