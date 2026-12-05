@@ -476,10 +476,49 @@ async function drain() {
   }
 }
 
+// ── DIVE-9970: the MX that cannot listen says so ───────────────────────────
+// On exact-swallow postfix already held :25: this MX never listened, wrote
+// nothing, and setup reported success while every mail met postfix's "Relay
+// access denied". Now a failed listen is one plain line in the log, the state
+// `5dive email server status` reads ("receiving: down"), and a retry each minute.
+const MX_HOST = process.env.OAMAIL_MX_HOST || '0.0.0.0'
+const MX_STATE = join(SPOOL, 'mx.state')
+const MX_RETRY_MS = Number(process.env.OAMAIL_MX_RETRY_MS || 60_000)
+let mxUp = false, mxSaid = false, mxRetry: ReturnType<typeof setTimeout> | null = null
+function mxState(line: string) {
+  try { mkdirSync(SPOOL, { recursive: true, mode: 0o700 }); writeFileSync(MX_STATE, `${line}\n`, { mode: 0o644 }) } catch {}
+}
+export function mxDownWhy(e: any, port: number): string {
+  if (e?.code === 'EADDRINUSE') return `another program already holds port ${port}`
+  if (e?.code === 'EACCES') return `not allowed to use port ${port}`
+  if (e?.code === 'EADDRNOTAVAIL') return `this server has no such address`
+  return String(e?.code ?? e?.message ?? e).replace(/[\t\r\n]+/g, ' ').slice(0, 160)
+}
+function mxDown(why: string) {
+  mxState(`down\t${MX_HOST}:${MX_PORT}\t${why}`)
+  if (!mxSaid) log(`MX NOT listening on ${MX_HOST}:${MX_PORT}: ${why}. Mail to @${conf.domain} cannot come in (sudo 5dive email server status). Trying again every minute.`)
+  mxSaid = true
+  if (!mxRetry) mxRetry = setTimeout(() => { mxRetry = null; mxListen() }, MX_RETRY_MS)
+}
+function mxListen() {
+  mx.listen(MX_PORT, MX_HOST, () => {
+    mxUp = true; mxSaid = false
+    mxState(`up\t${MX_HOST}:${MX_PORT}`)
+    log(`MX listening on ${MX_HOST}:${MX_PORT} for @${conf.domain}`)
+  })
+}
+
 if (/mailserver\.ts$/.test(process.argv[1] ?? '')) {
-  mx.on('error', e => log(`mx error: ${e}`))
+  mx.on('error', (e: any) => {
+    // A listen that fails (not a sender's broken connection) means no mail comes in.
+    if (!mxUp && (e?.syscall === 'listen' || ['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL'].includes(e?.code))) return mxDown(mxDownWhy(e, MX_PORT))
+    log(`mx error: ${e}`)
+  })
   sub.on('error', e => log(`submission error: ${e}`))
-  mx.listen(MX_PORT, process.env.OAMAIL_MX_HOST || '0.0.0.0', () => log(`MX listening on :${MX_PORT} for @${conf.domain}`))
+  mxState(`starting\t${MX_HOST}:${MX_PORT}`)
+  mxListen()
+  // A runtime that never reports the failed listen still gets it said.
+  setTimeout(() => { if (!mxUp && !mxSaid) mxDown('it did not start listening') }, 10_000).unref?.()
   sub.listen(SUB_PORT, SUB_HOST, () => log(`submission listening on ${SUB_HOST}:${SUB_PORT}`))
   setInterval(() => void drain(), 60_000)
   void drain()

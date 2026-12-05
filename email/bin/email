@@ -64,7 +64,11 @@
 #       asked as this box (5dive names a cloud box that has none). --if-needed:
 #       when mail for that name is already on, only agents without an address
 #       get one (the nightly update and a new agent run this).
-#   server status
+#       DIVE-9970: when postfix already holds port 25, setup puts this server
+#       behind it (postfix hands <name>.5dive.app to 127.0.0.1:2525; its own
+#       settings are appended to, never replaced). Any other mail server on
+#       port 25: setup refuses and says so, before anything is installed.
+#   server status             receiving: ok | down, and why
 #   server check              can this box send mail itself? (port 25 out)
 #       Setup runs the same check when no relay is named, and stops if the host
 #       blocks port 25 out: mail would sit in the queue and bounce days later.
@@ -93,6 +97,15 @@ CURL="${EMAIL_CURL:-curl}"
 MAIL_OPT="${EMAIL_MAIL_OPT:-/opt/5dive/oamail}"
 SYSTEMCTL="${EMAIL_SYSTEMCTL:-systemctl}"
 UNIT="5dive-mail"
+# DIVE-9970: who holds port 25, and postfix when it is the one.
+SYSTEMD_DIR="${EMAIL_SYSTEMD_DIR:-/etc/systemd/system}"
+SS="${EMAIL_SS:-ss}"
+UFW="${EMAIL_UFW:-ufw}"
+POSTFIX_DIR="${EMAIL_POSTFIX_DIR:-/etc/postfix}"
+POSTCONF="${EMAIL_POSTCONF:-postconf}"
+POSTMAP="${EMAIL_POSTMAP:-postmap}"
+MX_BEHIND_PORT="${EMAIL_MX_BEHIND_PORT:-2525}"
+MX_WAIT="${EMAIL_MX_WAIT:-15}"   # seconds setup waits for the mail server to take mail
 DIG="${EMAIL_DIG:-dig}"
 # DIVE-9120: 5dive's own Microsoft app (multi-tenant public client: no secret,
 # work/school AND personal accounts; registered in 5dive.onmicrosoft.com). It
@@ -175,6 +188,56 @@ _channel_on() {  # <agent> <info json>
   else
     "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to load the new settings"
   fi
+}
+
+# ── DIVE-9970: the agent knows its own address ───────────────────────────
+# Bo (Codex) was asked to his address and answered "what address did you send
+# it to?": it lived only in his channel config. Every connect writes one short
+# block into the agent's own standing instructions (CLAUDE.md for Claude Code,
+# ~/.codex/AGENTS.md for Codex), before the restart that loads them. The 5dive
+# markers make a re-run replace it, and keep it out of `5dive agent share`.
+NOTE_BEGIN='<!-- 5dive:email-address:begin -->'
+NOTE_END='<!-- 5dive:email-address:end -->'
+_agent_doc() {  # <agent> <type>
+  case "$2" in
+    codex) printf '%s/agent-%s/.codex/AGENTS.md' "$HOME_ROOT" "$1" ;;
+    *) printf '%s/agent-%s/.claude/CLAUDE.md' "$HOME_ROOT" "$1" ;;
+  esac
+}
+_note_strip() {  # <file>: the file without our block
+  awk -v b="$NOTE_BEGIN" -v e="$NOTE_END" '$0 == b { skip = 1; next } skip && $0 == e { skip = 0; next } !skip' "$1"
+}
+_agent_note() {  # <agent> <address> <info json>
+  local agent="$1" address="$2" type md user how tmp
+  type=$(jq -r '.type // "claude"' <<<"$3" 2>/dev/null || echo claude)
+  md=$(_agent_doc "$agent" "$type"); user=$(_agent_user "$agent")
+  if [[ "$type" == codex ]]; then
+    how="A mail to it comes to you as a turn that starts with [email]. Your answer to that turn is mailed back, in the same thread, from this address. You cannot start a new email yourself yet: ask your owner to."
+  else
+    how="A mail to it comes to you here as a chat (source \"email\"). Answer with the email reply tool; start a new email with its send tool."
+  fi
+  local rest=""; [[ -f "$md" ]] && rest=$(_note_strip "$md")
+  tmp=$(mktemp)
+  { [[ -n "${rest//[[:space:]]/}" ]] && printf '%s\n\n' "$rest"
+    printf '%s\n' "$NOTE_BEGIN" "## Your email address" \
+      "Your own email address is $address. When anyone asks for your email, give this address." \
+      "$how" \
+      "A first mail from someone new may wait for your owner's OK before you see it." "$NOTE_END"
+  } >"$tmp"
+  if [[ -f "$md" ]]; then
+    cat "$tmp" >"$md"   # in place: the file keeps its owner and mode
+  else
+    install -d -o "$user" -g "$(id -gn "$user")" -m 700 "$(dirname "$md")"
+    install -o "$user" -g "$(id -gn "$user")" -m 644 "$tmp" "$md"
+  fi
+  rm -f "$tmp"
+}
+_agent_note_off() {  # <agent>: from whichever file holds it
+  local md tmp
+  for md in "$(_agent_doc "$1" claude)" "$(_agent_doc "$1" codex)"; do
+    [[ -f "$md" ]] && grep -qxF "$NOTE_BEGIN" "$md" || continue
+    tmp=$(mktemp); _note_strip "$md" >"$tmp"; cat "$tmp" >"$md"; rm -f "$tmp"
+  done
 }
 
 _agent_check() {  # <agent> -> prints info json
@@ -284,6 +347,7 @@ email_connect() {
      imap:{host:$ih, port:$ip, secure:$is, user:$u, pass:$pw},
      smtp:{host:$sh, port:$sp, secure:$ss, user:$u, pass:$pw}} + $keep')"
   unset secret
+  _agent_note "$agent" "$address" "$info"
   _channel_on "$agent" "$info"
   email_audit connect "$agent" "--address=$address" "--imap-host=$ih" "--smtp-host=$sh"
   cat <<EOF
@@ -551,6 +615,7 @@ _connect_microsoft() {  # <agent> <name> <info> <address> <login> <tenant> <clie
   out=""
   # A password left from an earlier connect must not outlive the switch.
   rm -f "$(_connector "$agent")"
+  _agent_note "$agent" "$address" "$info"
   _channel_on "$agent" "$info"
   email_audit connect "$agent" "--address=$address" --provider=microsoft "--tenant=$tenant" "--client-id=$client"
   local via="signed in through your firm's own app" end="Your IT can end this access any time in Microsoft Entra (remove the app, or sign the mailbox out everywhere)."
@@ -608,6 +673,7 @@ _connect_self() {  # <agent> <name> <info>
     {address:$a, name:$n, mode:"local", maildir:$m,
      smtp:{host:"127.0.0.1", port:587, secure:false, user:$a, pass:$pw}} + $keep')"
   unset pass
+  _agent_note "$agent" "$address" "$info"
   _channel_on "$agent" "$info"
   email_audit connect "$agent" --self-hosted "--address=$address"
   cat <<EOF
@@ -714,6 +780,7 @@ email_disconnect() {
     jq --arg a "$agent" 'del(.agents[$a])' "$MAIL_ETC/server.json" >"$tmp" && install -m 600 "$tmp" "$MAIL_ETC/server.json"; rm -f "$tmp"
   fi
   rm -f "$(_state_dir "$agent")/config.json" "$(_connector "$agent")" "$(_ms_pending "$agent")"
+  _agent_note_off "$agent"
   email_audit disconnect "$agent"
   echo "$agent is off email. The mailbox password or Microsoft sign-in is deleted from this server; mail already received stays in its files."
 }
@@ -951,7 +1018,10 @@ _app_give_addresses() {  # <domain> all|new
   for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
     _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 || continue
     # `new`: an agent with any address keeps it (its own, or the firm's mailbox).
-    if [[ "$which" == new ]] && [[ -n "$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null)" ]]; then
+    local addr; addr=$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null || true)
+    if [[ "$which" == new && -n "$addr" ]]; then
+      # DIVE-9970: agents given an address before the note existed learn it now.
+      _agent_note "$ag" "$addr" "$(_agent_json "$ag" || echo '{}')" || warn "could not tell $ag its address"
       have=$((have + 1)); continue
     fi
     (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
@@ -965,6 +1035,159 @@ _app_give_addresses() {  # <domain> all|new
   echo "Mail to them arrives as a chat. Each agent sends at most 20 mails a day and 2 a minute,"
   echo "this server 100 a day, and a first mail to a new address waits for your tap."
   echo "A new agent gets its address by itself."
+}
+
+# ── DIVE-9970: who holds port 25, and mail behind postfix ────────────────
+# exact-swallow ran postfix for a domain of its own on 0.0.0.0:25. Setup
+# installed this mail server anyway, its MX could not listen, and Gmail's mail
+# for bo@<name>.5dive.app met postfix's "Relay access denied". Setup said done.
+#
+# Who holds port 25: none | ours | postfix | postfix-local (postfix, for this
+# server's own mail only) | other:<program>.
+_mx_holder() {
+  local line name="" pid=""
+  line=$("$SS" -Hltnp 'sport = :25' 2>/dev/null | head -1 || true)
+  [[ -n "$line" ]] || { echo none; return 0; }
+  [[ "$line" =~ \(\(\"([^\"]+)\",pid=([0-9]+) ]] && { name="${BASH_REMATCH[1]}"; pid="${BASH_REMATCH[2]}"; }
+  if [[ -n "$pid" && -r "/proc/$pid/cmdline" ]] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'mailserver\.ts'; then
+    echo ours; return 0
+  fi
+  if [[ "$name" == master ]] && command -v "$POSTCONF" >/dev/null 2>&1; then
+    # A postfix that listens on loopback only takes no mail from outside: nothing to stand behind.
+    case "$("$POSTCONF" -c "$POSTFIX_DIR" -h inet_interfaces 2>/dev/null | tr -d ' ')" in
+      loopback-only|localhost|127.0.0.1|::1|127.0.0.1,::1|"[::1]") echo postfix-local ;;
+      *) echo postfix ;;
+    esac
+    return 0
+  fi
+  echo "other:${name:-unknown}"
+}
+
+# Where this server's MX listens, "<host> <port>": the behind-postfix drop-in moves it.
+_mx_dropin() { printf '%s/%s.service.d/behind-postfix.conf' "$SYSTEMD_DIR" "$UNIT"; }
+_mx_addr() {
+  local port=25 host=127.0.0.1 f v
+  for f in "$SYSTEMD_DIR/$UNIT.service.d"/*.conf; do
+    [[ -r "$f" ]] || continue
+    v=$(grep -oE 'OAMAIL_MX_PORT=[0-9]+' "$f" | tail -1 || true); [[ -n "$v" ]] && port="${v#*=}"
+    v=$(grep -oE 'OAMAIL_MX_HOST=[0-9A-Za-z.:]+' "$f" | tail -1 || true); [[ -n "$v" ]] && host="${v#*=}"
+  done
+  [[ "$host" == 0.0.0.0 || "$host" == "::" ]] && host=127.0.0.1
+  printf '%s %s\n' "$host" "$port"
+}
+
+# 0 = this server's own MX greets on its port (its greeting carries "OpenAgent Mail").
+_mx_receiving() {
+  local h p
+  read -r h p < <(_mx_addr)
+  # shellcheck disable=SC2016
+  timeout 4 bash -c '
+    exec 3<>"/dev/tcp/$1/$2" || exit 1
+    IFS= read -r -t 3 line <&3 || exit 1
+    printf "QUIT\r\n" >&3
+    [[ "$line" == 220*"OpenAgent Mail"* ]]' _ "$h" "$p" 2>/dev/null
+}
+
+# Why the MX is not taking mail, as the mail server wrote it (mailserver.ts, mx.state).
+_mx_down_why() {
+  local f="$MAIL_SPOOL/mx.state"
+  if [[ -r "$f" && "$(cut -f1 "$f" | head -1)" == down ]]; then cut -f3 "$f" | head -1; return 0; fi
+  echo "the mail server is not answering"
+}
+
+# Postfix values are lists ("a, b c"): is <token> one of them?
+_pf_has() { tr ', \t' '\n\n\n' <<<"$1" | grep -qxF -- "$2"; }
+_pf_get() { "$POSTCONF" -c "$POSTFIX_DIR" -h "$1" 2>/dev/null || true; }
+# Append to a postfix setting, never replace it. 0 = changed, 1 = already there.
+_pf_append() {  # <param> <value to add> [<token that shows it is there>]
+  local cur; cur=$(_pf_get "$1")
+  _pf_has "$cur" "${3:-$2}" && return 1
+  "$POSTCONF" -c "$POSTFIX_DIR" -e "$1 = ${cur:+$cur, }$2" || fail "$E_VALIDATION" "could not change postfix's $1"
+}
+_pf_map_has() { [[ -f "$1" ]] && awk -v d="$2" '$1 == d { f = 1 } END { exit !f }' "$1"; }
+# A map line for <domain>. Any value counts: a line put in by hand is kept.
+_pf_map_add() {  # <file> <domain> <value>
+  _pf_map_has "$1" "$2" && return 1
+  printf '%s %s\n' "$2" "$3" >>"$1"
+}
+
+# Is postfix handing <domain> to this server's MX, and refusing unknown names?
+_postfix_wired() {  # <domain>
+  local t="$POSTFIX_DIR/transport_5dive" v="$POSTFIX_DIR/verify_5dive"
+  _pf_has "$(_pf_get relay_domains)" "$1" && _pf_has "$(_pf_get transport_maps)" "hash:$t" && _pf_map_has "$t" "$1" \
+    && _pf_has "$(_pf_get smtpd_recipient_restrictions)" "hash:$v" && _pf_map_has "$v" "$1"
+}
+
+# Put this server behind the postfix that holds port 25: postfix takes mail for
+# <domain> and hands it to 127.0.0.1:$MX_BEHIND_PORT, and asks this server first
+# whether the name exists, so mail for nobody is refused while the sender is
+# still connected (no bounce to a faked sender). Postfix's own mail and settings
+# stay: values are appended to, main.cf is saved before the first change, and a
+# second run (or the state main made by hand on exact-swallow) changes nothing.
+#
+# The sender check behind postfix: the MX sees 127.0.0.1 as the sender, so SPF
+# cannot pass; a mail is confirmed through DKIM (Gmail, Outlook, every big
+# sender signs). XFORWARD could carry the real address, but any program on
+# this server could then claim any address on 127.0.0.1:$MX_BEHIND_PORT and
+# have a faked mail read as confirmed, so it stays off.
+_behind_postfix() {  # <domain>
+  local d="$1" t="$POSTFIX_DIR/transport_5dive" v="$POSTFIX_DIR/verify_5dive" dropin changed=0 h p
+  dropin=$(_mx_dropin)
+  read -r h p < <(_mx_addr)
+  if [[ "$h" != 127.0.0.1 || "$p" != "$MX_BEHIND_PORT" ]]; then
+    install -d -m 755 "$(dirname "$dropin")"
+    printf '%s\n' "# 5dive email (DIVE-9970): postfix holds port 25 on this server and hands" \
+      "# mail for $d to this mail server here." "[Service]" \
+      "Environment=OAMAIL_MX_PORT=$MX_BEHIND_PORT" "Environment=OAMAIL_MX_HOST=127.0.0.1" >"$dropin"
+    chmod 644 "$dropin"
+    "$SYSTEMCTL" daemon-reload
+  fi
+  _postfix_wired "$d" && { echo "Postfix already takes this server's mail on port 25 and passes @$d on: nothing to change there."; return 0; }
+  [[ -f "$POSTFIX_DIR/main.cf" ]] && cp -p "$POSTFIX_DIR/main.cf" "$POSTFIX_DIR/main.cf.bak-5dive-$(date -u +%Y%m%dT%H%M%SZ)"
+  _pf_map_add "$t" "$d" "smtp:[127.0.0.1]:$MX_BEHIND_PORT" && changed=1
+  _pf_map_add "$v" "$d" "reject_unverified_recipient" && changed=1
+  if (( changed )) || [[ ! -e "$t.db" || ! -e "$v.db" ]]; then
+    "$POSTMAP" "hash:$t" && "$POSTMAP" "hash:$v" || fail "$E_VALIDATION" "postfix could not read its new maps ($t, $v)"
+  fi
+  _pf_append relay_domains "$d" || true
+  _pf_append transport_maps "hash:$t" || true
+  _pf_append smtpd_recipient_restrictions "check_recipient_access hash:$v" "hash:$v" || true
+  "$SYSTEMCTL" reload postfix >&2 2>/dev/null || postfix reload >&2 2>/dev/null \
+    || warn "postfix did not reload: sudo systemctl reload postfix"
+  echo "Postfix already takes this server's mail on port 25: mail for @$d now comes in through it. Postfix's own mail is unchanged (its settings were added to; main.cf was saved first)."
+}
+
+# Postfix gone from port 25: the drop-in would leave port 25 to nobody.
+_not_behind_postfix() {
+  local dropin; dropin=$(_mx_dropin)
+  [[ -e "$dropin" ]] || return 0
+  rm -f "$dropin"
+  "$SYSTEMCTL" daemon-reload
+}
+
+_mx_other_text() {  # <program>
+  cat <<EOF
+This server already runs another mail server on port 25 ($1), so mail for the
+agents could not come in. Nothing was changed. Postfix is the one 5dive can
+share port 25 with. Pick one:
+  - Give each agent a mailbox you already have instead:
+      sudo 5dive email connect <agent> --address=<a> --provider=microsoft|google|other
+  - Or move that mail server off port 25 (or switch it to postfix), then run
+    this setup again.
+EOF
+}
+
+_mx_local_text() {
+  cat <<EOF
+This server's postfix holds port 25 for its own mail only (it listens on this
+server, not on the internet), so mail for the agents could not come in.
+Nothing was changed. Pick one:
+  - Let postfix take mail from the internet (inet_interfaces = all in
+    /etc/postfix/main.cf, then: sudo systemctl restart postfix), then run this
+    setup again.
+  - Or give each agent a mailbox you already have instead:
+      sudo 5dive email connect <agent> --address=<a> --provider=microsoft|google|other
+EOF
 }
 
 _server_setup() {
@@ -1008,7 +1231,7 @@ _server_setup() {
     fi
     if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] \
        && [[ "$(jq -r 'if .signer then .domain else "" end' "$MAIL_ETC/server.json" 2>/dev/null)" == "$domain" ]] \
-       && "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null; then
+       && "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null && _mx_receiving; then
       _app_give_addresses "$domain" new
       return 0
     fi
@@ -1062,6 +1285,15 @@ _server_setup() {
     unset rpw
   fi
 
+  # DIVE-9970: who holds port 25? Checked before anything is installed, so a
+  # refusal leaves the box as it was.
+  local holder; holder=$(_mx_holder)
+  case "$holder" in
+    none|ours|postfix) ;;
+    postfix-local) _mx_local_text >&2; exit "$E_VALIDATION" ;;
+    *) _mx_other_text "${holder#other:}" >&2; exit "$E_VALIDATION" ;;
+  esac
+
   step "Installing OpenAgent Mail into $MAIL_OPT"
   install -d -m 755 "$MAIL_OPT"
   install -m 644 "$EMAIL_PLUGIN_ROOT/mailserver.ts" "$EMAIL_PLUGIN_ROOT/mail.ts" "$EMAIL_PLUGIN_ROOT/package.json" "$MAIL_OPT/"
@@ -1086,14 +1318,14 @@ _server_setup() {
     '{domain:$d, hostname:$h, agents:$ag} + (if $sg == null then {dkim:{selector:$s, key:$k}} else {hostname:$d, signer:$sg} end) + (if $r == null then {} else {relay:$r} end)' >"$tmp"
   install -m 600 "$tmp" "$MAIL_ETC/server.json"; rm -f "$tmp"
 
-  local exec
+  local exec h p
   if _node_ok; then
     exec="$(command -v node) --experimental-strip-types --no-warnings $MAIL_OPT/mailserver.ts"
   else
     warn "Node 22.6 or newer is not here; running on Bun, which cannot offer encrypted delivery (STARTTLS) to senders yet"
     exec="$(command -v bun) $MAIL_OPT/mailserver.ts"
   fi
-  cat >"/etc/systemd/system/$UNIT.service" <<EOF
+  cat >"$SYSTEMD_DIR/$UNIT.service" <<EOF
 [Unit]
 Description=OpenAgent Mail (5dive) for $domain
 After=network-online.target
@@ -1112,13 +1344,25 @@ ProtectSystem=full
 WantedBy=multi-user.target
 EOF
   "$SYSTEMCTL" daemon-reload
+  if [[ "$holder" == postfix ]]; then _behind_postfix "$domain"; else _not_behind_postfix; fi
   "$SYSTEMCTL" enable --now "$UNIT" >&2 || fail "$E_VALIDATION" "the mail server did not start: journalctl -u $UNIT"
   "$SYSTEMCTL" restart "$UNIT"
+  # DIVE-9970: "done" only once mail can come in. A server that runs but takes
+  # no mail gave every agent an address nobody could write to.
+  local waited=0
+  until _mx_receiving; do
+    if (( waited >= MX_WAIT )); then
+      read -r h p < <(_mx_addr)
+      echo "The mail server runs but takes no mail on $h:$p ($(_mx_down_why)), so mail to @$domain would not arrive. No agent was given an address. Look: journalctl -u $UNIT; then run this setup again." >&2
+      exit "$E_VALIDATION"
+    fi
+    sleep 1; waited=$((waited + 1))
+  done
   email_audit server setup "--domain=$domain" ${rh:+"--relay-host=$rh"}
   if (( app )); then
     # The box firewall shuts every port but ssh, 80 and 443 (harden.sh): mail comes in on 25.
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-      ufw allow 25/tcp comment 'mail (5dive email)' >/dev/null || warn "could not open port 25: mail from outside will not arrive"
+    if command -v "$UFW" >/dev/null 2>&1 && "$UFW" status 2>/dev/null | grep -q '^Status: active'; then
+      "$UFW" allow 25/tcp comment 'mail (5dive email)' >/dev/null || warn "could not open port 25: mail from outside will not arrive"
     fi
     _app_give_addresses "$domain" all
     return 0
@@ -1226,6 +1470,17 @@ _server_status() {
   q=$({ find "$MAIL_SPOOL/queue" -name '*.json' 2>/dev/null || true; } | wc -l); n=$(jq '.agents | length' "$conf")
   echo "domain:     $domain"
   echo "server:     ${active:-inactive}"
+  # DIVE-9970: whether mail can come in at all, and why not.
+  local fix="sudo 5dive email server setup"
+  jq -e '.signer' "$conf" >/dev/null 2>&1 && fix+=" --5dive-app"
+  if ! _mx_receiving; then
+    echo "receiving:  down: mail to @$domain cannot come in ($(_mx_down_why)). Fix: $fix"
+  elif [[ "$(_mx_addr)" != "127.0.0.1 25" ]]; then
+    if _postfix_wired "$domain"; then echo "receiving:  ok (through this server's postfix on port 25)"
+    else echo "receiving:  down: postfix on port 25 does not pass mail for @$domain on. Fix: $fix"; fi
+  else
+    echo "receiving:  ok (port 25)"
+  fi
   echo "agents:     $n ($(jq -r '.agents | keys | map(. + "@'"$domain"'") | join(", ")' "$conf"))"
   echo "relay:      $(jq -r '.relay.host // "none (straight to the recipient)"' "$conf")"
   _filters_line
