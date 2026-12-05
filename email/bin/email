@@ -60,8 +60,8 @@
 #       firm's own server: --relay-host.
 #   server setup --5dive-app [--if-needed]
 #       DIVE-9864/9924: every agent at <agent>@<this server's name>.5dive.app,
-#       OINOA-96: or, on a partner's box, under the partner's mail domain
-#       (<agent>@<name>.oinoa.me): whichever name the API gives this box,
+#       Partner mail: or, on a partner's box, under the partner's mail domain
+#       (<agent>@<name>.mail.example): whichever name the API gives this box,
 #       each mail signed and counted by 5dive. The name comes from 5dive's API,
 #       asked as this box (5dive names a cloud box that has none). --if-needed:
 #       when mail for that name is already on, only agents without an address
@@ -1237,12 +1237,12 @@ _server_setup() {
     # as the box, which name it has: 5dive names a box that has none on that call.
     local api; api=$(grep -m1 -E '^https?://[^[:space:]]+$' "$API_BASE_FILE" 2>/dev/null || true)
     [[ -n "$api" ]] || api="$FIVE_API_DEFAULT"
-    # OINOA-96: the words name no platform: a partner's client reads them too.
+    # The words name no platform: a partner's client reads them too.
     _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN >/dev/null || fail "$E_NOT_FOUND" "this server is not linked to its account, so its mail cannot be signed"
     local from_api=1
     domain=$(_app_domain "$api" || true)
     [[ -n "$domain" ]] || { from_api=0; domain=$(sed -n 's/^NAME=//p' "$APP_NAME_FILE" 2>/dev/null | head -1 || true); }
-    # OINOA-96: a partner's box is named under the partner's mail domain (<name>.oinoa.me), and only
+    # Partner mail: a partner's box is named under the partner's mail domain (<name>.mail.example), and only
     # the API says so (the name file is 5dive.app's self-hosted path). Never a 5dive domain but 5dive.app.
     if ! [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.5dive\.app$ ]]; then
       (( from_api )) && [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$ ]] \

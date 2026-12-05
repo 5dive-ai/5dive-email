@@ -109,15 +109,15 @@ describe("the box's own 5dive.app name is the one exception to DIVE-9825", () =>
   })
 })
 
-// OINOA-96: a partner's box is <name>.<partner mail domain> (OINOA: oinoa.me), signed by the same
-// API (d=oinoa.me). Its outside mail goes once signed; nothing the agent or the client reads names 5dive.
-describe("OINOA-96: a partner's mail domain, signed centrally", () => {
+// Partner mail: a partner's box is <name>.<partner mail domain> (say mail.example), signed by the same
+// API (d=mail.example). Its outside mail goes once signed; nothing the agent or the client reads names 5dive.
+describe("Partner mail: a partner's mail domain, signed centrally", () => {
   const none = { dkimNotNeeded: false, dkimTxt: null, pubB64: null }
-  test('signed: <name>.oinoa.me may send outside with no key on the box', () => {
-    expect(outsideSendBlock({ domain: 'even-branch.oinoa.me', ...none, signedBy5dive: true })).toBeNull()
+  test('signed: <name>.mail.example may send outside with no key on the box', () => {
+    expect(outsideSendBlock({ domain: 'calm-lake.mail.example', ...none, signedBy5dive: true })).toBeNull()
   })
   test('not signed: it needs its own DKIM record, as any domain of a client', () => {
-    expect(outsideSendBlock({ domain: 'even-branch.oinoa.me', ...none })).toContain('DNS records for even-branch.oinoa.me')
+    expect(outsideSendBlock({ domain: 'calm-lake.mail.example', ...none })).toContain('DNS records for calm-lake.mail.example')
   })
   test("the signer's words name no platform", () => {
     for (const e of ['cap', 'pace', 'paused', 'stopped', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable'])
@@ -125,7 +125,7 @@ describe("OINOA-96: a partner's mail domain, signed centrally", () => {
         expect(signerWhy(e, why)).not.toMatch(/5dive/i)
   })
   test('no box token: refused in words that name no platform', async () => {
-    const r = await signVia({ api: 'https://api.example.com', token_file: '/nonexistent/conn.env' }, 'maya', 'a@example.com', Buffer.from('From: maya@even-branch.oinoa.me\r\n\r\nhi\r\n'), (async () => { throw new Error('no call expected') }) as unknown as typeof fetch)
+    const r = await signVia({ api: 'https://api.example.com', token_file: '/nonexistent/conn.env' }, 'ann', 'a@example.com', Buffer.from('From: ann@calm-lake.mail.example\r\n\r\nhi\r\n'), (async () => { throw new Error('no call expected') }) as unknown as typeof fetch)
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.why).not.toMatch(/5dive/i)
   })

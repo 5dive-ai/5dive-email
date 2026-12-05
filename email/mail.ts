@@ -139,7 +139,7 @@ export function dkimTxtCarries(records: string[][], pubB64: string): boolean {
  *  (mail stays on the office network, where no DMARC check stands between): only our domains are refused. */
 export function outsideSendBlock(o: { domain: string; dkimNotNeeded: boolean; dkimTxt: string[][] | null; pubB64: string | null; signedBy5dive?: boolean }): string | null {
   // DIVE-9864: the one exception. 5dive signs each mail (and counts it) at submission.
-  // OINOA-96: so does a partner's box on the partner's mail domain (<name>.oinoa.me): the
+  // Partner mail: so does a partner's box on the partner's mail domain (<name>.mail.example): the
   // signer is the API, which signs only the box's own name; never one of 5dive's other domains.
   if (o.signedBy5dive && (isBoxAppName(o.domain) || !isOurDomain(o.domain))) return null
   if (isOurDomain(o.domain)) return ourDomainText(o.domain)
@@ -768,7 +768,7 @@ function signerAuth(s: Signer): string | null {
   }
 }
 
-/** The API's refusals, in words the agent can act on. OINOA-96: they name no platform (a partner's client reads them). */
+/** The API's refusals, in words the agent can act on. They name no platform (a partner's client reads them). */
 export function signerWhy(error: string, why: string | undefined): string {
   switch (error) {
     case 'cap': return `${why ?? 'the daily limit is reached'}. Sending opens again after midnight UTC.`
