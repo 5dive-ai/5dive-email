@@ -385,6 +385,24 @@ run disconnect max
 [[ $RC == 0 && ! -e "$CFG" && "$(cat "$W/channels")" == none ]] \
   && ok "T3 disconnect works when email is the agent's only channel (channels=none)" || bad "T3 email-only disconnect" "$RC $OUT"
 
+echo "server status as an agent, not root (DIVE-10046)"
+# setup keeps the settings root-only (dir 700, server.json 600): an agent's
+# status must say the server is there, never "no mail server" (report 2364).
+N=$(mktemp -d); chmod 755 "$N"; install -m 755 "$BIN" "$N/email"
+mkdir -p "$N/etc"; echo '{"domain":"example.com","agents":{}}' >"$N/etc/server.json"; chmod 600 "$N/etc/server.json"; chmod 700 "$N/etc"
+printf '#!/usr/bin/env bash\nexit 3\n' >"$N/down"; printf '#!/usr/bin/env bash\nexit 0\n' >"$N/up"; chmod 755 "$N/down" "$N/up"
+as_agent() { OUT=$(cd / && env -i PATH="$PATH" HOME=/ EMAIL_MAIL_ETC="$1" EMAIL_SYSTEMCTL="$2" setpriv --reuid=65534 --regid=65534 --clear-groups bash "$N/email" server status 2>&1); RC=$?; }
+as_agent "$N/etc" "$N/down"
+[[ $RC == 0 && "$OUT" == *"this box has a mail server"*"sudo 5dive email server status"* && "$OUT" != *"no mail server"* ]] \
+  && ok "N1 not root, settings root-only: says the box has a mail server and to ask with sudo" || bad "N1 root-only settings" "$RC $OUT"
+as_agent "$N/none" "$N/up"
+[[ $RC == 0 && "$OUT" == *"this box has a mail server"* && "$OUT" != *"no mail server"* ]] \
+  && ok "N2 not root, the mail server unit is up: never \"no mail server\"" || bad "N2 unit up" "$RC $OUT"
+as_agent "$N/none" "$N/down"
+[[ $RC == 0 && "$OUT" == *"no mail server on this box"*"server setup --domain="* ]] \
+  && ok "N3 a box with no mail server still says so, with the setup line" || bad "N3 none" "$RC $OUT"
+rm -rf "$N"
+
 echo "connect, a Microsoft 365 mailbox (DIVE-8407), against a stand-in Microsoft sign-in"
 BUN="${EMAIL_BUN:-$(command -v bun || true)}"
 if [[ -z "$BUN" ]]; then

@@ -1491,7 +1491,16 @@ _server_refresh() {
 
 _server_status() {
   local conf="$MAIL_ETC/server.json"
-  [[ -r "$conf" ]] || { echo "no mail server on this box (sudo 5dive email server setup --domain=<d>)"; return 0; }
+  if [[ ! -r "$conf" ]]; then
+    # DIVE-10046: setup keeps $MAIL_ETC root-only (700, server.json 600), so an
+    # agent cannot read it. A box that has a server must not hear it has none.
+    if [[ -d "$MAIL_ETC" ]] || "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null; then
+      echo "this box has a mail server; its settings are root-only. See them with: sudo 5dive email server status"
+    else
+      echo "no mail server on this box (sudo 5dive email server setup --domain=<d>)"
+    fi
+    return 0
+  fi
   local domain active q n
   domain=$(jq -r .domain "$conf"); active=$("$SYSTEMCTL" is-active "$UNIT" 2>/dev/null || true)
   q=$({ find "$MAIL_SPOOL/queue" -name '*.json' 2>/dev/null || true; } | wc -l); n=$(jq '.agents | length' "$conf")
