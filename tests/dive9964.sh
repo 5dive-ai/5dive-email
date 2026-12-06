@@ -83,7 +83,7 @@ export CURL_ANSWER="{\"domain\":\"$D\"}" EMAIL_MX_WAIT=1 STUB_AGENTS="max bo kim
 run() { : >"$STUB_LOG"; : >"$CTL_LOG"; : >"$RUN_LOG"; OUT=$(bash "$BIN" "$@" 2>&1); RC=$?; }
 status() { OUT=$(bash "$BIN" server setup --status 2>&1); RC=$?; }
 # Until the job's unit is gone (at most 30 s).
-wait_job() { local i; for i in $(seq 300); do [[ -e "$UNIT_ON" ]] || return 0; sleep 0.1; done; return 1; }
+wait_job() { for _ in $(seq 300); do [[ -e "$UNIT_ON" ]] || return 0; sleep 0.1; done; return 1; }
 
 # The mail server is "on" for $D: a stand-in greets as OpenAgent Mail on its port.
 python3 "$ROOT/tests/greeter.py" "220 $D ESMTP OpenAgent Mail" "$W/gport" "$W/glog" >/dev/null 2>&1 & PIDS+=($!)
@@ -135,7 +135,7 @@ n=0; for a in max bo kim; do [[ "$(jq -r .address "$W/home/agent-$a/.claude/chan
 [[ "$(stat -c %a "$JOB")" == 644 ]] && ok "J12 the job's file is world-readable (the status needs no secret)" || bad "J12 mode" "$(stat -c %a "$JOB")"
 
 echo "--detach: a job that fails, a job that was killed"
-rm -rf "$SNAP"/*; rm -f "$W/etc/server.json"; : >"$W/opt-blocker"
+rm -rf "${SNAP:?}"/*; rm -f "$W/etc/server.json"; : >"$W/opt-blocker"
 MAIL_DOWN=1 EMAIL_MAIL_OPT="$W/opt-blocker/opt" run server setup --5dive-app --if-needed --detach
 [[ $RC == 0 && "$OUT" == "setup: running"* ]] && ok "J13 the full setup (mail not on yet) also starts as a job" || bad "J13 start" "$RC $OUT"
 wait_job || bad "J14 the job did not end in 30 s"
