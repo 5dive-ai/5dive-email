@@ -66,6 +66,10 @@
 #       asked as this box (5dive names a cloud box that has none). --if-needed:
 #       when mail for that name is already on, only agents without an address
 #       get one (the nightly update and a new agent run this).
+#       DIVE-9964: --detach runs it as a background job and returns at once
+#       (each agent restarts once to take its address, ~9 s each, so a large
+#       team ran past the app's one request); `server setup --status` says how
+#       far it got: `setup: running|done|failed|none`, `agents: <n> of <total>`.
 #       DIVE-9970: when postfix already holds port 25, setup puts this server
 #       behind it (postfix hands <name>.5dive.app to 127.0.0.1:2525; its own
 #       settings are appended to, never replaced). Any other mail server on
@@ -108,6 +112,13 @@ POSTCONF="${EMAIL_POSTCONF:-postconf}"
 POSTMAP="${EMAIL_POSTMAP:-postmap}"
 MX_BEHIND_PORT="${EMAIL_MX_BEHIND_PORT:-2525}"
 MX_WAIT="${EMAIL_MX_WAIT:-15}"   # seconds setup waits for the mail server to take mail
+# DIVE-9964: `server setup --5dive-app --detach` runs in its own transient unit
+# (out of shelld's cgroup, as the CLI's `agent install --detach`): the app polls
+# `server setup --status`, which reads the job's file. RuntimeMaxSec bounds it.
+SYSTEMD_RUN="${EMAIL_SYSTEMD_RUN:-systemd-run}"
+SETUP_JOB="${EMAIL_SETUP_JOB:-/var/lib/5dive/email-setup.json}"
+SETUP_UNIT="5dive-email-setup"
+SETUP_MAX_SEC="${EMAIL_SETUP_MAX_SEC:-3600}"
 DIG="${EMAIL_DIG:-dig}"
 # DIVE-9120: 5dive's own Microsoft app (multi-tenant public client: no secret,
 # work/school AND personal accounts; registered in 5dive.onmicrosoft.com). It
@@ -952,7 +963,7 @@ email_server() {
     setup) _server_setup "$@" ;;
     status) _server_status "$@" ;;
     check) _server_check "$@" ;;
-    *) fail "$E_USAGE" "usage: 5dive email server setup --domain=<d> | status | check" ;;
+    *) fail "$E_USAGE" "usage: 5dive email server setup --domain=<d> | setup --5dive-app [--if-needed] [--detach] | setup --status | status | check" ;;
   esac
 }
 
@@ -1033,18 +1044,24 @@ _app_domain() {  # <api>
 }
 
 # Every agent here gets <agent>@<domain>. `new`: only those without that address yet.
+# DIVE-9964: in the background job, how many are through so far (`server setup --status`).
 _app_give_addresses() {  # <domain> all|new
-  local domain="$1" which="$2" ag n=0 have=0
+  local domain="$1" which="$2" ag n=0 have=0 i=0 names=()
   for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
-    _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 || continue
+    _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 && names+=("$ag")
+  done
+  _job_on && _job_write running 0 "${#names[@]}"
+  for ag in ${names[@]+"${names[@]}"}; do
     # `new`: an agent with any address keeps it (its own, or the firm's mailbox).
     local addr; addr=$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null || true)
     if [[ "$which" == new && -n "$addr" ]]; then
       # DIVE-9970: agents given an address before the note existed learn it now.
       _agent_note "$ag" "$addr" "$(_agent_json "$ag" || echo '{}')" || warn "could not tell $ag its address"
-      have=$((have + 1)); continue
+      have=$((have + 1))
+    else
+      (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
     fi
-    (email_connect "$ag" --self-hosted >/dev/null) && n=$((n + 1)) || warn "could not give $ag its address"
+    i=$((i + 1)); _job_on && _job_write running "$i" "${#names[@]}"
   done
   if [[ "$which" == new ]]; then
     echo "Mail for $domain is on. $n agent(s) got an address now, $have had one already."
@@ -1055,6 +1072,77 @@ _app_give_addresses() {  # <domain> all|new
   echo "Mail to them arrives as a chat. Each agent sends at most 20 mails a day and 2 a minute,"
   echo "this server 100 a day, and a first mail to a new address waits for your tap."
   echo "A new agent gets its address by itself."
+}
+
+# ── DIVE-9964: setup as a background job ──────────────────────────────────
+# Turn on in the app ran setup through one request; on a box with 36 agents it
+# took ~5 minutes and the request died at the proxy (HTTP 502) while setup went
+# on. Now the app starts it with --detach and polls --status. The job's file
+# (SETUP_JOB, JSON) holds state running|done|failed, done/total agents and, on
+# failure, the box's own words; its output goes to the .log beside it.
+_job_on() { [[ "${EMAIL_SETUP_IN_JOB:-0}" == 1 ]]; }
+
+_job_write() {  # <state> <done> <total|null> [problem]
+  local tmp started
+  install -d -m 755 "$(dirname "$SETUP_JOB")"
+  started=$(jq -r '.started // empty' "$SETUP_JOB" 2>/dev/null || true)
+  [[ "$started" =~ ^[0-9]+$ ]] || started=$(date +%s)
+  tmp=$(mktemp "$SETUP_JOB.XXXXXX")
+  jq -n --arg s "$1" --argjson d "$2" --argjson t "$3" --arg p "${4:-}" --argjson st "$started" --argjson now "$(date +%s)" \
+    '{state:$s, done:$d, total:$t, started:$st, updated:$now} + (if $p == "" then {} else {problem:$p} end)' >"$tmp"
+  chmod 644 "$tmp"; mv -f "$tmp" "$SETUP_JOB"
+}
+
+# What the job said last: its last `error:` line, else its last words after a step.
+_job_problem() {
+  local log="${SETUP_JOB%.json}.log" m
+  m=$(grep '^error: ' "$log" 2>/dev/null | tail -1 | sed 's/^error: //' || true)
+  [[ -n "$m" ]] || m=$(awk '/^==> /{b=""; next} /^warn: /{next} NF{b=b (b==""?"":" ") $0} END{print b}' "$log" 2>/dev/null | cut -c1-600 || true)
+  printf '%s' "${m:-the setup stopped before it finished}"
+}
+
+_job_end() {  # <exit code>
+  local d t
+  d=$(jq -r '.done // 0' "$SETUP_JOB" 2>/dev/null || echo 0); [[ "$d" =~ ^[0-9]+$ ]] || d=0
+  t=$(jq -c '.total // null' "$SETUP_JOB" 2>/dev/null || echo null); [[ "$t" =~ ^([0-9]+|null)$ ]] || t=null
+  if [[ "$1" == 0 ]]; then _job_write "done" "$d" "$t"; else _job_write failed "$d" "$t" "$(_job_problem)"; fi
+}
+
+_setup_detach() {  # <if_needed 0|1>
+  # A second tap (or a reopened sheet) while it runs joins that job.
+  if "$SYSTEMCTL" is-active --quiet "$SETUP_UNIT" 2>/dev/null; then
+    echo "setup: running"
+    echo "Email setup is already running in the background. Check: sudo 5dive email server setup --status"
+    return 0
+  fi
+  install -d -m 755 "$(dirname "$SETUP_JOB")"
+  rm -f "$SETUP_JOB"; : >"${SETUP_JOB%.json}.log"
+  _job_write running 0 null
+  local args=(server setup --5dive-app); (( $1 )) && args+=(--if-needed)
+  if ! "$SYSTEMD_RUN" --unit="$SETUP_UNIT" --collect --quiet -p "RuntimeMaxSec=$SETUP_MAX_SEC" \
+       --setenv=EMAIL_SETUP_IN_JOB=1 --setenv="PATH=$PATH" "$(command -v bash)" "$EMAIL_PLUGIN_ROOT/bin/email" "${args[@]}" >/dev/null 2>&1; then
+    _job_write failed 0 null "could not start the setup in the background"
+    fail "$E_VALIDATION" "could not start the setup in the background (systemd-run)"
+  fi
+  echo "setup: running"
+  echo "Email setup runs in the background now. Check: sudo 5dive email server setup --status"
+}
+
+_setup_job_status() {
+  [[ -r "$SETUP_JOB" ]] || { echo "setup: none"; return 0; }
+  local s d t p
+  s=$(jq -r '.state // "none"' "$SETUP_JOB" 2>/dev/null || echo none)
+  d=$(jq -r '.done // 0' "$SETUP_JOB" 2>/dev/null || echo 0)
+  t=$(jq -r '.total // empty' "$SETUP_JOB" 2>/dev/null || true)
+  p=$(jq -r '.problem // empty' "$SETUP_JOB" 2>/dev/null || true)
+  # The job writes done or failed as it exits: still "running" with no unit, it was killed (a restart, its time bound).
+  if [[ "$s" == running ]] && ! "$SYSTEMCTL" is-active --quiet "$SETUP_UNIT" 2>/dev/null; then
+    s=failed; p="the setup stopped before it finished; turn it on again"
+  fi
+  echo "setup: $s"
+  [[ -n "$t" ]] && echo "agents: $d of $t"
+  [[ -n "$p" ]] && echo "problem: $p"
+  return 0
 }
 
 # ── DIVE-9970: who holds port 25, and mail behind postfix ────────────────
@@ -1211,12 +1299,18 @@ EOF
 }
 
 _server_setup() {
-  local domain="" rh="" rp=587 rl="" task="" preset="" app=0 if_needed=0 a
+  local domain="" rh="" rp=587 rl="" task="" preset="" app=0 if_needed=0 detach=0 a
+  # DIVE-9964: how far the background job got (no root needed: its file is world-readable).
+  if [[ "${1:-}" == --status ]]; then
+    [[ $# -eq 1 ]] || fail "$E_USAGE" "--status takes nothing else: sudo 5dive email server setup --status"
+    _setup_job_status; return 0
+  fi
   for a in "$@"; do
     case "$a" in
       --domain=*) domain="${a#*=}"; domain="${domain,,}" ;;
       --5dive-app) app=1 ;;
       --if-needed) if_needed=1 ;;
+      --detach) detach=1 ;;
       --relay=*) preset="${a#*=}" ;;
       --relay-host=*) rh="${a#*=}" ;;
       --relay-port=*) rp="${a#*=}" ;;
@@ -1226,6 +1320,12 @@ _server_setup() {
     esac
   done
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email server setup --domain=<d>"
+  (( detach && ! app )) && fail "$E_USAGE" "--detach goes with --5dive-app"
+  # DIVE-9964: inside the background job, everything goes to its log and its end is written down.
+  if _job_on; then
+    exec >>"${SETUP_JOB%.json}.log" 2>&1
+    trap '_job_end $?' EXIT
+  fi
   # DIVE-9864: every agent at <agent>@<this box's name>.5dive.app. 5dive signs
   # and counts each outgoing mail (20 a day per agent, 100 per server), so the
   # box makes no key and needs no DNS of its own.
@@ -1256,6 +1356,9 @@ _server_setup() {
       echo "This server's mail is on $(jq -r '.domain // "a domain of your own"' "$MAIL_ETC/server.json"): left as it is."
       return 0
     fi
+    # DIVE-9964: the name is known and nothing refused it: the rest (installing, every agent's
+    # address and restart) runs in the background, and this call returns at once.
+    if (( detach )); then _setup_detach "$if_needed"; return 0; fi
     if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] \
        && [[ "$(jq -r 'if .signer then .domain else "" end' "$MAIL_ETC/server.json" 2>/dev/null)" == "$domain" ]] \
        && "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null && _mx_receiving; then
