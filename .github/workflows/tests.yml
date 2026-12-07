@@ -50,6 +50,9 @@ jobs:
       # After bun install: the M arms run the real mail server.
       - name: port 25 taken, and the agent knows its address (DIVE-9970)
         run: sudo env "PATH=$PATH" bash tests/dive9970.sh
+      # DIVE-9964: Turn on for a large team runs setup as a background job; --status says how far it got.
+      - name: setup in the background, and its progress (DIVE-9964)
+        run: sudo env "PATH=$PATH" bash tests/dive9964.sh
       # DIVE-8407: a Microsoft 365 mailbox, against stand-ins for Microsoft's
       # sign-in, Exchange Online's IMAP and its SMTP (XOAUTH2 only).
       - name: end to end, Microsoft 365 (stand-ins)
