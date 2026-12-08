@@ -148,5 +148,46 @@ RUN_REFUSE=1 run server setup --5dive-app --if-needed --detach
 [[ $RC == 3 && "$OUT" == *"could not start the setup in the background"* ]] && { status; [[ "$OUT" == "setup: failed"* ]]; } \
   && ok "J16 systemd-run refuses: exit 3 in words, and --status says failed" || bad "J16 refuse" "$RC $OUT"
 
+echo "DIVE-10115: mail on one of 5dive's own domains moves to the box's free name"
+# wavy-bloom (olivia's QA box) was set up on wavy-bloom.5dive.com before DIVE-9825 refused it:
+# the app listed «records to add at your domain» there, which no owner can add, and nothing from
+# it could reach an outside address. --if-needed left it as it is, so no tap ever moved it.
+OLD=wavy-bloom.5dive.com
+cfg() { printf '%s/home/agent-%s/.claude/channels/email/config.json' "$W" "$1"; }
+legacy() {
+  rm -f "$JOB" "$UNIT_ON"; rm -rf "${SNAP:?}"/*
+  jq -n --arg d "$OLD" '{domain:$d, hostname:("mail." + $d), agents:{max:{maildir:"/x"}}, dkim:{selector:"oa1", key:"/k"}}' >"$W/etc/server.json"
+  for a in max bo kim; do rm -f "$(cfg "$a")"; mkdir -p "$(dirname "$(cfg "$a")")"; done
+  jq -n --arg a "max@$OLD" '{address:$a, name:"Max", mode:"local", maildir:"/x", smtp:{host:"127.0.0.1", port:587, user:$a, pass:"p"}, allowed:["ann@firm.com"]}' >"$(cfg max)"
+  jq -n '{address:"bo@gmail.com", name:"Bo", mode:"imap", imap:{host:"imap.gmail.com"}, smtp:{host:"smtp.gmail.com"}}' >"$(cfg bo)"
+  chown -R "$ME" "$W/home"
+}
+legacy
+run server setup --5dive-app --if-needed --detach
+[[ $RC == 0 && "$OUT" == "setup: running"* && "$OUT" != *"left as it is"* && -s "$RUN_LOG" ]] \
+  && ok "L1 Turn on (--if-needed --detach) on a box whose mail is on $OLD starts the move, not «left as it is»" || bad "L1 detach" "$RC $OUT"
+wait_job || bad "L2 the job did not end in 30 s"
+status
+[[ "$OUT" == "setup: done"* ]] && ok "L2 the move ran as the background job: setup: done" || bad "L2 job" "$OUT $(cat "${JOB%.json}.log" 2>/dev/null)"
+[[ "$(jq -r '.domain' "$W/etc/server.json")" == "$D" ]] && jq -e '.signer and (.dkim | not)' "$W/etc/server.json" >/dev/null \
+  && ok "L3 the server is on $D now, signed by 5dive, no DKIM key of its own" || bad "L3 server" "$(cat "$W/etc/server.json")"
+[[ "$(jq -r .address "$(cfg max)")" == "max@$D" && "$(jq -c .allowed "$(cfg max)")" == '["ann@firm.com"]' ]] \
+  && ok "L4 an agent whose address was on $OLD moves to max@$D and keeps its settings" || bad "L4 max" "$(cat "$(cfg max)")"
+[[ "$(jq -r .address "$(cfg kim)")" == "kim@$D" ]] && ok "L5 an agent with no address gets kim@$D" || bad "L5 kim" "$(cat "$(cfg kim)" 2>&1)"
+[[ "$(jq -r '.address + " " + .mode' "$(cfg bo)")" == "bo@gmail.com imap" ]] && ok "L6 an agent on its own Gmail keeps it" || bad "L6 bo" "$(cat "$(cfg bo)")"
+grep -q "Mail moved from $OLD to $D. 2 agent(s) have their address there now, 1 kept their own." "${JOB%.json}.log" \
+  && ok "L7 the job says what moved, in words" || bad "L7 words" "$(cat "${JOB%.json}.log")"
+legacy
+run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$(jq -r .address "$(cfg max)")" == "max@$D" && "$OUT" == *"Mail moved from $OLD to $D"* ]] \
+  && ok "L8 the same move in the foreground (a plugin run with no job, a new agent's call)" || bad "L8 foreground" "$RC $OUT"
+run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" != *moved* && "$(jq -r .address "$(cfg max)")" == "max@$D" ]] \
+  && ok "L9 run again: nothing more moves (the server is on $D now)" || bad "L9 again" "$RC $OUT"
+jq --arg d "ai.firm.com" '.domain = $d | del(.signer) | .dkim = {selector:"oa1", key:"/k"}' "$W/etc/server.json" >"$W/j" && cat "$W/j" >"$W/etc/server.json"
+run server setup --5dive-app --if-needed --detach
+[[ $RC == 0 && "$OUT" == *"mail is on ai.firm.com: left as it is."* && ! -s "$RUN_LOG" ]] \
+  && ok "L10 the owner's own domain (ai.firm.com) is still left as it is" || bad "L10 own" "$RC $OUT"
+
 echo "$PASS passed, $FAIL failed"
 (( FAIL == 0 ))

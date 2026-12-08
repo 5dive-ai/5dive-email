@@ -1044,9 +1044,11 @@ _app_domain() {  # <api>
 }
 
 # Every agent here gets <agent>@<domain>. `new`: only those without that address yet.
+# `moved:<old>` (DIVE-10115): those without one, or whose address was on <old>; any other keeps its own.
 # DIVE-9964: in the background job, how many are through so far (`server setup --status`).
-_app_give_addresses() {  # <domain> all|new
-  local domain="$1" which="$2" ag n=0 have=0 i=0 names=()
+_app_give_addresses() {  # <domain> all|new|moved:<old domain>
+  local domain="$1" which="$2" ag n=0 have=0 i=0 names=() old=""
+  [[ "$which" == moved:* ]] && { old="${which#moved:}"; which=new; }
   for ag in $("$FIVEDIVE_BIN" agent list --json 2>/dev/null | jq -r '(.data // .)[]? | .name // empty'); do
     _name_ok "$ag" && id "$(_agent_user "$ag")" >/dev/null 2>&1 && names+=("$ag")
   done
@@ -1054,7 +1056,7 @@ _app_give_addresses() {  # <domain> all|new
   for ag in ${names[@]+"${names[@]}"}; do
     # `new`: an agent with any address keeps it (its own, or the firm's mailbox).
     local addr; addr=$(jq -r '.address // empty' "$(_cfg "$ag")" 2>/dev/null || true)
-    if [[ "$which" == new && -n "$addr" ]]; then
+    if [[ "$which" == new && -n "$addr" && ( -z "$old" || "${addr,,}" != *"@${old,,}" ) ]]; then
       # DIVE-9970: agents given an address before the note existed learn it now.
       _agent_note "$ag" "$addr" "$(_agent_json "$ag" || echo '{}')" || warn "could not tell $ag its address"
       have=$((have + 1))
@@ -1063,6 +1065,10 @@ _app_give_addresses() {  # <domain> all|new
     fi
     i=$((i + 1)); _job_on && _job_write running "$i" "${#names[@]}"
   done
+  if [[ -n "$old" ]]; then
+    echo "Mail moved from $old to $domain. $n agent(s) have their address there now, $have kept their own."
+    return 0
+  fi
   if [[ "$which" == new ]]; then
     echo "Mail for $domain is on. $n agent(s) got an address now, $have had one already."
     return 0
@@ -1352,9 +1358,17 @@ _server_setup() {
     # --if-needed (the nightly update and a new agent run it): a mail server already
     # up for this name only gives the agents that have none their address.
     # It never replaces mail the owner runs on a domain of their own.
+    # DIVE-10115: except mail on one of 5dive's own domains (wavy-bloom.5dive.com, set up before
+    # DIVE-9825 refused them). It is no domain of the owner's: its records are 5dive's to publish, so
+    # no owner can add them, and mail from it can never reach an outside address. It moves to this
+    # box's free name; the agents whose address was on it move with it, any other keeps its own.
+    local moved_from=""
     if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] && ! jq -e '.signer' "$MAIL_ETC/server.json" >/dev/null 2>&1; then
-      echo "This server's mail is on $(jq -r '.domain // "a domain of your own"' "$MAIL_ETC/server.json"): left as it is."
-      return 0
+      moved_from=$(jq -r '.domain // empty' "$MAIL_ETC/server.json" 2>/dev/null || true)
+      if [[ -z "$moved_from" ]] || ! _our_domain "$moved_from"; then
+        echo "This server's mail is on ${moved_from:-a domain of your own}: left as it is."
+        return 0
+      fi
     fi
     # DIVE-9964: the name is known and nothing refused it: the rest (installing, every agent's
     # address and restart) runs in the background, and this call returns at once.
@@ -1494,7 +1508,7 @@ EOF
     if command -v "$UFW" >/dev/null 2>&1 && "$UFW" status 2>/dev/null | grep -q '^Status: active'; then
       "$UFW" allow 25/tcp comment 'mail (5dive email)' >/dev/null || warn "could not open port 25: mail from outside will not arrive"
     fi
-    _app_give_addresses "$domain" all
+    if [[ -n "${moved_from:-}" ]]; then _app_give_addresses "$domain" "moved:$moved_from"; else _app_give_addresses "$domain" all; fi
     return 0
   fi
   echo
