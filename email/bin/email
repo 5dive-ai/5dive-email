@@ -111,6 +111,7 @@ POSTFIX_DIR="${EMAIL_POSTFIX_DIR:-/etc/postfix}"
 POSTCONF="${EMAIL_POSTCONF:-postconf}"
 POSTMAP="${EMAIL_POSTMAP:-postmap}"
 MX_BEHIND_PORT="${EMAIL_MX_BEHIND_PORT:-2525}"
+MX_PORT="${EMAIL_MX_PORT:-25}"   # the port mail comes in on (tests move it off 25)
 MX_WAIT="${EMAIL_MX_WAIT:-15}"   # seconds setup waits for the mail server to take mail
 # DIVE-9964: `server setup --5dive-app --detach` runs in its own transient unit
 # (out of shelld's cgroup, as the CLI's `agent install --detach`): the app polls
@@ -1178,7 +1179,8 @@ _setup_job_status() {
 # for bo@<name>.5dive.app met postfix's "Relay access denied". Setup said done.
 #
 # Who holds port 25: none | ours | postfix | postfix-local (postfix, for this
-# server's own mail only) | other:<program>.
+# server's own mail only: the mail server takes the other addresses, DIVE-10643)
+# | other:<program>.
 _mx_holder() {
   local line name="" pid=""
   line=$("$SS" -Hltnp 'sport = :25' 2>/dev/null | head -1 || true)
@@ -1189,6 +1191,7 @@ _mx_holder() {
   fi
   if [[ "$name" == master ]] && command -v "$POSTCONF" >/dev/null 2>&1; then
     # A postfix that listens on loopback only takes no mail from outside: nothing to stand behind.
+    # (The mail server then listens on the box's outside addresses: mailserver.ts, DIVE-10643.)
     case "$("$POSTCONF" -c "$POSTFIX_DIR" -h inet_interfaces 2>/dev/null | tr -d ' ')" in
       loopback-only|localhost|127.0.0.1|::1|127.0.0.1,::1|"[::1]") echo postfix-local ;;
       *) echo postfix ;;
@@ -1201,7 +1204,7 @@ _mx_holder() {
 # Where this server's MX listens, "<host> <port>": the behind-postfix drop-in moves it.
 _mx_dropin() { printf '%s/%s.service.d/behind-postfix.conf' "$SYSTEMD_DIR" "$UNIT"; }
 _mx_addr() {
-  local port=25 host=127.0.0.1 f v
+  local port="$MX_PORT" host=127.0.0.1 f v
   for f in "$SYSTEMD_DIR/$UNIT.service.d"/*.conf; do
     [[ -r "$f" ]] || continue
     v=$(grep -oE 'OAMAIL_MX_PORT=[0-9]+' "$f" | tail -1 || true); [[ -n "$v" ]] && port="${v#*=}"
@@ -1211,16 +1214,43 @@ _mx_addr() {
   printf '%s %s\n' "$host" "$port"
 }
 
-# 0 = this server's own MX greets on its port (its greeting carries "OpenAgent Mail").
-_mx_receiving() {
-  local h p
-  read -r h p < <(_mx_addr)
+# DIVE-10643: where mx.state says the MX is up on port 25 for the outside
+# ("<host> <port>", IPv4 first; a wildcard is probed on 127.0.0.1). Nothing when
+# it is down, or up only on loopback (behind postfix, DIVE-9970).
+_mx_up_outside() {
+  local f="$MAIL_SPOOL/mx.state" st hp h p best=""
+  [[ -r "$f" ]] || return 1
+  IFS=$'\t' read -r st hp _ <"$f" || true
+  [[ "$st" == up ]] || return 1
+  for hp in $hp; do
+    p="${hp##*:}"; h="${hp%:*}"; h="${h#[}"; h="${h%]}"
+    [[ "$p" == "$MX_PORT" ]] || continue
+    case "$h" in 127.*|::1|localhost|"") continue ;; 0.0.0.0|::) h=127.0.0.1 ;; esac
+    [[ "$h" == *:* ]] && { [[ -n "$best" ]] || best="$h $p"; continue; }
+    best="$h $p"; break
+  done
+  [[ -n "$best" ]] || return 1
+  printf '%s\n' "$best"
+}
+
+# 0 = this server's own MX greets <host> <port> (its greeting carries "OpenAgent Mail").
+_mx_greets() {
   # shellcheck disable=SC2016
   timeout 4 bash -c '
     exec 3<>"/dev/tcp/$1/$2" || exit 1
     IFS= read -r -t 3 line <&3 || exit 1
     printf "QUIT\r\n" >&3
-    [[ "$line" == 220*"OpenAgent Mail"* ]]' _ "$h" "$p" 2>/dev/null
+    [[ "$line" == 220*"OpenAgent Mail"* ]]' _ "$1" "$2" 2>/dev/null
+}
+
+# 0 = this server's own MX greets on its port: where the drop-ins put it, or
+# (DIVE-10643) the outside addresses it took when another program held loopback :25.
+_mx_receiving() {
+  local h p
+  read -r h p < <(_mx_addr)
+  _mx_greets "$h" "$p" && return 0
+  read -r h p < <(_mx_up_outside) || return 1
+  _mx_greets "$h" "$p"
 }
 
 # Why the MX is not taking mail, as the mail server wrote it (mailserver.ts, mx.state).
@@ -1309,19 +1339,6 @@ share port 25 with. Pick one:
       sudo 5dive email connect <agent> --address=<a> --provider=microsoft|google|other
   - Or move that mail server off port 25 (or switch it to postfix), then run
     this setup again.
-EOF
-}
-
-_mx_local_text() {
-  cat <<EOF
-This server's postfix holds port 25 for its own mail only (it listens on this
-server, not on the internet), so mail for the agents could not come in.
-Nothing was changed. Pick one:
-  - Let postfix take mail from the internet (inet_interfaces = all in
-    /etc/postfix/main.cf, then: sudo systemctl restart postfix), then run this
-    setup again.
-  - Or give each agent a mailbox you already have instead:
-      sudo 5dive email connect <agent> --address=<a> --provider=microsoft|google|other
 EOF
 }
 
@@ -1454,8 +1471,9 @@ _server_setup() {
   # refusal leaves the box as it was.
   local holder; holder=$(_mx_holder)
   case "$holder" in
-    none|ours|postfix) ;;
-    postfix-local) _mx_local_text >&2; exit "$E_VALIDATION" ;;
+    # DIVE-10643: postfix on loopback only keeps 127.0.0.1:25 for the box's own
+    # mail; the mail server takes port 25 on the box's other addresses itself.
+    none|ours|postfix|postfix-local) ;;
     *) _mx_other_text "${holder#other:}" >&2; exit "$E_VALIDATION" ;;
   esac
 
@@ -1647,9 +1665,13 @@ _server_status() {
   # DIVE-9970: whether mail can come in at all, and why not.
   local fix="sudo 5dive email server setup"
   jq -e '.signer' "$conf" >/dev/null 2>&1 && fix+=" --5dive-app"
+  # DIVE-10643: a mail server that says (mx.state) it is up on an outside port
+  # 25, and greets there, is ok whatever else holds 127.0.0.1:25: no postfix to check.
   if ! _mx_receiving; then
     echo "receiving:  down: mail to @$domain cannot come in ($(_mx_down_why)). Fix: $fix"
-  elif [[ "$(_mx_addr)" != "127.0.0.1 25" ]]; then
+  elif _mx_up_outside >/dev/null; then
+    echo "receiving:  ok (port 25)"
+  elif [[ "$(_mx_addr)" != "127.0.0.1 $MX_PORT" ]]; then
     if _postfix_wired "$domain"; then echo "receiving:  ok (through this server's postfix on port 25)"
     else echo "receiving:  down: postfix on port 25 does not pass mail for @$domain on. Fix: $fix"; fi
   else
