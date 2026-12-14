@@ -47,7 +47,7 @@ import { createHash, createPublicKey, randomUUID, timingSafeEqual } from 'node:c
 import { resolveMx, resolve as dnsResolve } from 'node:dns/promises'
 import { connect as netConnect } from 'node:net'
 import { authenticate } from 'mailauth'
-import { hostname as osHost } from 'node:os'
+import { hostname as osHost, networkInterfaces } from 'node:os'
 import { SMTPServer } from 'smtp-server'
 import nodemailer from 'nodemailer'
 import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
@@ -202,7 +202,7 @@ function noteFiltered(agent: string, kind: 'virus' | 'spam', from: string, detai
 const stamp = (peer: string, by: string) => Buffer.from(`Received: from ${peer.replace(/[^0-9a-fA-F.:]/g, '')} by ${by} with ESMTP; ${new Date().toUTCString()}\r\n`)
 
 // ── :25, the MX ─────────────────────────────────────────────────────────────
-const mx = new SMTPServer({
+const mxOpts: ConstructorParameters<typeof SMTPServer>[0] = {
   name: helo(),
   banner: 'OpenAgent Mail',
   authOptional: true,
@@ -241,7 +241,8 @@ const mx = new SMTPServer({
       cb(e)
     }
   },
-})
+}
+const mx = new SMTPServer(mxOpts)
 
 // ── DIVE-9825: may this box send to outside addresses at all? ─────────────
 // Mail sent straight out passes DMARC only through this box's DKIM signature,
@@ -481,6 +482,7 @@ async function drain() {
 // nothing, and setup reported success while every mail met postfix's "Relay
 // access denied". Now a failed listen is one plain line in the log, the state
 // `5dive email server status` reads ("receiving: down"), and a retry each minute.
+const MX_HOST_SET = !!process.env.OAMAIL_MX_HOST  // a drop-in (behind postfix, or a hand fix) picked the address
 const MX_HOST = process.env.OAMAIL_MX_HOST || '0.0.0.0'
 const MX_STATE = join(SPOOL, 'mx.state')
 const MX_RETRY_MS = Number(process.env.OAMAIL_MX_RETRY_MS || 60_000)
@@ -494,9 +496,9 @@ export function mxDownWhy(e: any, port: number): string {
   if (e?.code === 'EADDRNOTAVAIL') return `this server has no such address`
   return String(e?.code ?? e?.message ?? e).replace(/[\t\r\n]+/g, ' ').slice(0, 160)
 }
-function mxDown(why: string) {
-  mxState(`down\t${MX_HOST}:${MX_PORT}\t${why}`)
-  if (!mxSaid) log(`MX NOT listening on ${MX_HOST}:${MX_PORT}: ${why}. Mail to @${conf.domain} cannot come in (sudo 5dive email server status). Trying again every minute.`)
+function mxDown(why: string, where = `${MX_HOST}:${MX_PORT}`) {
+  mxState(`down\t${where}\t${why}`)
+  if (!mxSaid) log(`MX NOT listening on ${where}: ${why}. Mail to @${conf.domain} cannot come in (sudo 5dive email server status). Trying again every minute.`)
   mxSaid = true
   if (!mxRetry) mxRetry = setTimeout(() => { mxRetry = null; mxListen() }, MX_RETRY_MS)
 }
@@ -507,18 +509,77 @@ function mxListen() {
     log(`MX listening on ${MX_HOST}:${MX_PORT} for @${conf.domain}`)
   })
 }
+const isListenErr = (e: any) => e?.syscall === 'listen' || e?.syscall === 'bind' || ['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL'].includes(e?.code)
+
+// ── DIVE-10643: postfix holds 127.0.0.1:25 only, the MX takes the rest ─────
+// On teal-fox postfix ran with inet_interfaces = loopback-only, for the box's
+// own mail. 0.0.0.0:25 then never binds (EADDRINUSE), though <public IP>:25 is
+// free, and 43 agent addresses got no mail for 5.5 days. So when the wildcard
+// is taken and no drop-in chose an address, the MX listens on each of the
+// box's own non-loopback addresses (IPv4 and IPv6) instead. A holder on every
+// interface (postfix that takes outside mail) leaves each of them taken too:
+// that box stays down here and is wired behind postfix by setup (DIVE-9970).
+// New addresses (a second IP, DHCP) are picked up on the minute.
+export const mxHostPort = (h: string, port: number) => h.includes(':') ? `[${h}]:${port}` : `${h}:${port}`
+export function outsideAddrs(ifs: ReturnType<typeof networkInterfaces> = networkInterfaces()): string[] {
+  const v4: string[] = [], v6: string[] = []
+  for (const list of Object.values(ifs)) for (const a of list ?? []) {
+    if (a.internal) continue
+    const fam = String(a.family)
+    if (fam === 'IPv4' || fam === '4') { if (!a.address.startsWith('127.')) v4.push(a.address) }
+    else if (!/^fe[89ab]/i.test(a.address) && a.address !== '::1') v6.push(a.address)  // link-local needs a zone: no sender reaches it
+  }
+  return [...new Set([...v4, ...v6])]
+}
+const mxEach = new Map<string, SMTPServer>()
+let mxEachTimer: ReturnType<typeof setInterval> | null = null, mxEachBusy = false
+function listenOn(host: string): Promise<any> {
+  const s = new SMTPServer(mxOpts)
+  return new Promise(res => {
+    let done = false
+    const end = (e: any) => { if (done) return; done = true; if (!e) mxEach.set(host, s); res(e) }
+    s.on('error', (e: any) => { if (!done && isListenErr(e)) return end(e); log(`mx error: ${e}`) })
+    setTimeout(() => end(new Error('it did not start listening')), 10_000).unref?.()
+    s.listen(MX_PORT, host, () => end(null))
+  })
+}
+async function mxEachAddr(first: any) {
+  if (mxEachBusy) return
+  mxEachBusy = true
+  try {
+    const want = outsideAddrs().filter(h => !mxEach.has(h))
+    const errs: [string, any][] = []
+    for (const h of want) { const e = await listenOn(h); if (e) errs.push([h, e]) }
+    const now = [...mxEach.keys()].map(h => mxHostPort(h, MX_PORT))
+    if (now.length) {
+      const was = mxUp
+      mxUp = true; mxSaid = false
+      if (mxRetry) { clearTimeout(mxRetry); mxRetry = null }
+      mxState(`up\t${now.join(' ')}`)
+      if (!was || want.length > errs.length) log(`MX listening on ${now.join(' ')} for @${conf.domain} (port ${MX_PORT} on all addresses is taken by another program, on this server only)`)
+      for (const [h, e] of errs) log(`MX not listening on ${mxHostPort(h, MX_PORT)}: ${mxDownWhy(e, MX_PORT)}`)
+      if (!mxEachTimer) mxEachTimer = setInterval(() => void mxEachAddr(null), MX_RETRY_MS)
+      return
+    }
+    mxDown(mxDownWhy(first ?? errs[0]?.[1], MX_PORT), want.length ? `${MX_HOST}:${MX_PORT} or ${want.map(h => mxHostPort(h, MX_PORT)).join(' ')}` : undefined)
+  } finally { mxEachBusy = false }
+}
+function mxFailed(e: any) {
+  if (e?.code === 'EADDRINUSE' && !MX_HOST_SET) return void mxEachAddr(e)
+  mxDown(mxDownWhy(e, MX_PORT))
+}
 
 if (/mailserver\.ts$/.test(process.argv[1] ?? '')) {
   mx.on('error', (e: any) => {
     // A listen that fails (not a sender's broken connection) means no mail comes in.
-    if (!mxUp && (e?.syscall === 'listen' || ['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL'].includes(e?.code))) return mxDown(mxDownWhy(e, MX_PORT))
+    if (!mxUp && isListenErr(e)) return mxFailed(e)
     log(`mx error: ${e}`)
   })
   sub.on('error', e => log(`submission error: ${e}`))
   mxState(`starting\t${MX_HOST}:${MX_PORT}`)
   mxListen()
   // A runtime that never reports the failed listen still gets it said.
-  setTimeout(() => { if (!mxUp && !mxSaid) mxDown('it did not start listening') }, 10_000).unref?.()
+  setTimeout(() => { if (!mxUp && !mxSaid && !mxEachBusy) mxDown('it did not start listening') }, 10_000).unref?.()
   sub.listen(SUB_PORT, SUB_HOST, () => log(`submission listening on ${SUB_HOST}:${SUB_PORT}`))
   setInterval(() => void drain(), 60_000)
   void drain()

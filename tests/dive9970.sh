@@ -72,9 +72,9 @@ fn()  { OUT=$(bash -c 'source "$1"; shift; "$@"' _ "$BIN" "$@" 2>&1); RC=$?; }
 SS_POSTFIX='LISTEN 0 100 0.0.0.0:25 0.0.0.0:* users:(("master",pid=1,fd=13))'
 PDROP="$W/systemd/5dive-mail.service.d/behind-postfix.conf"
 
-greeter() {  # <name> <greeting>: a fake mail server, its port in $GPORT
+greeter() {  # <name> <greeting> [<address>]: a fake mail server, its port in $GPORT
   local d="$W/g-$1"; mkdir -p "$d"
-  python3 "$ROOT/tests/greeter.py" "$2" "$d/port" "$d/log" >/dev/null 2>&1 & PIDS+=($!)
+  python3 "$ROOT/tests/greeter.py" "$2" "$d/port" "$d/log" "${@:3}" >/dev/null 2>&1 & PIDS+=($!)
   local _i; for _i in $(seq 50); do [[ -s "$d/port" ]] && break; sleep 0.1; done
   GPORT=$(cat "$d/port")
 }
@@ -138,10 +138,15 @@ SS_LINE='LISTEN 0 100 0.0.0.0:25 0.0.0.0:* users:(("exim4",pid=1,fd=3))' run ser
 [[ $RC == 3 && "$OUT" == *"another mail server on port 25 (exim4)"* && "$OUT" == *"Nothing was changed"* && "$OUT" != *"Installing"* \
    && ! -e "$W/etc/server.json" && -z "$(ls "$W/systemd")" ]] \
   && ok "S1 another mail server on port 25: refused in plain words before anything is installed" || bad "S1 other" "$RC $OUT"
-echo 'inet_interfaces = loopback-only' >"$PF/main.cf"
-SS_LINE="$SS_POSTFIX" run server setup --5dive-app
-[[ $RC == 3 && "$OUT" == *"for its own mail only"* && "$OUT" != *"Installing"* && ! -e "$W/etc/server.json" ]] \
-  && ok "S2 a postfix for this server's own mail only: refused, says why and how" || bad "S2 local postfix" "$RC $OUT"
+# DIVE-10643: a postfix for this server's own mail (127.0.0.1:25 only) is no
+# reason to refuse: the mail server takes port 25 on the box's other addresses.
+# Here nothing answers (systemctl is a stand-in), so setup goes all the way to
+# its receiving check and fails there, with postfix and its settings untouched.
+echo 'inet_interfaces = loopback-only' >"$PF/main.cf"; cp "$PF/main.cf" "$W/main.local"
+SS_LINE="${SS_POSTFIX/0.0.0.0:25/127.0.0.1:25}" run server setup --5dive-app
+[[ $RC == 3 && "$OUT" != *"for its own mail only"* && "$OUT" == *"Installing"* && "$OUT" == *"takes no mail"* && -s "$W/etc/server.json" \
+   && ! -e "$PDROP" && ! -e "$PF/transport_5dive" ]] && cmp -s "$PF/main.cf" "$W/main.local" && ! grep -q 'reload postfix' "$CTL_LOG" \
+  && ok "S2 a postfix for this server's own mail only: no refusal, no behind-postfix wiring, postfix left as it was" || bad "S2 local postfix" "$RC $OUT $(ls "$W/systemd"; cat "$CTL_LOG")"
 rm -f "$PF/main.cf"
 
 greeter oamail "220 $D ESMTP OpenAgent Mail"
@@ -233,9 +238,70 @@ if [[ -d "$ROOT/email/node_modules/smtp-server" ]] && command -v node >/dev/null
   mkdir -p "$W/systemd/5dive-mail.service.d"; printf '[Service]\nEnvironment=OAMAIL_MX_PORT=%s\nEnvironment=OAMAIL_MX_HOST=127.0.0.1\n' "$P" >"$PDROP"
   [[ "$(cut -f1 "$W/m2/mx.state" 2>/dev/null)" == up ]] && fn _mx_receiving && [[ $RC == 0 ]] \
     && ok "M2 a free port: 'up', and status's probe knows the real server by its greeting" || bad "M2 up" "$RC $(cat "$W/m2/mx.state" "$W/m2.err" 2>&1)"
+
+  # DIVE-10643: postfix on loopback only (teal-fox): the wildcard is taken, the
+  # MX listens on each of the box's own outside addresses, and status says ok.
+  OUTSIDE=$(ip -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' | grep -v '^fe[89ab]' | head -1)
+  if [[ -n "$OUTSIDE" ]]; then
+    mkdir -p "$W/m3" "$W/m4" "$W/m5"
+    greeter local "220 localhost ESMTP Postfix"; LP=$GPORT        # holds 127.0.0.1:$LP only
+    OAMAIL_CONFIG="$W/m.json" OAMAIL_SPOOL="$W/m3" OAMAIL_MX_PORT=$LP OAMAIL_SUB_PORT="$(free_port)" \
+      "${NODE[@]}" "$ROOT/email/mailserver.ts" 2>"$W/m3.err" & PIDS+=($!)
+    for _ in $(seq 50); do grep -q '^up\|^down' "$W/m3/mx.state" 2>/dev/null && break; sleep 0.1; done
+    ST3=$(cat "$W/m3/mx.state" 2>/dev/null)
+    OH="$OUTSIDE"; [[ "$OH" == *:* ]] && OH="[$OH]"
+    [[ "$(cut -f1 <<<"$ST3")" == up && " $(cut -f2 <<<"$ST3") " == *" $OH:$LP "* && "$ST3" != *127.0.0.1* && "$ST3" != *0.0.0.0* ]] \
+      && grep -q "MX listening on .*$OH:$LP" "$W/m3/mail.log" \
+      && ok "M3 127.0.0.1:$LP held by a local-only mail server: the MX listens on the box's own addresses ($(cut -f2 <<<"$ST3"))" || bad "M3 outside bind" "$ST3 $(cat "$W/m3/mail.log" "$W/m3.err" 2>&1)"
+    OUT=$(EMAIL_MX_PORT=$LP bash -c 'source "$1"; _mx_greets "$2" "$3"' _ "$BIN" "$OUTSIDE" "$LP" 2>&1); G3=$?
+    [[ $G3 == 0 && "$(head -c 200 "$W/g-local/log" 2>/dev/null)" == "" ]] \
+      && ok "M3b a sender on the outside address meets this mail server, not the local one" || bad "M3b outside greeting" "$G3 $OUT"
+    # Status reads the server's own word: ok, not "postfix does not pass mail".
+    rm -rf "$W/systemd/5dive-mail.service.d"; cp "$W/m3/mx.state" "$W/spool/mx.state"
+    printf '{"domain":"%s","agents":{},"signer":{"url":"x"}}' "$D" >"$W/etc/server.json"
+    : >"$PF/main.cf"
+    OUT=$(EMAIL_MX_PORT=$LP bash "$BIN" server status 2>&1)
+    [[ "$OUT" == *"receiving:  ok (port 25)"* && "$OUT" != *"postfix"* ]] \
+      && ok "M3c status with the MX up on the outside address: receiving ok" || bad "M3c status ok" "$(grep receiving <<<"$OUT")"
+    # The teal-fox hand fix (a drop-in naming the address) reads ok too.
+    mkdir -p "$W/systemd/5dive-mail.service.d"; printf '[Service]\nEnvironment=OAMAIL_MX_HOST=%s\n' "$OUTSIDE" >"$W/systemd/5dive-mail.service.d/hand.conf"
+    OUT=$(EMAIL_MX_PORT=$LP bash "$BIN" server status 2>&1)
+    [[ "$OUT" == *"receiving:  ok (port 25)"* ]] && ok "M3d the hand fix (OAMAIL_MX_HOST=<address> drop-in): receiving ok, not 'postfix does not pass mail'" || bad "M3d hand fix" "$(grep receiving <<<"$OUT")"
+    rm -rf "$W/systemd/5dive-mail.service.d"
+    # Down is still down: the server's state says down and nothing of ours greets.
+    printf 'down\t0.0.0.0:%s\tanother program already holds port %s\n' "$LP" "$LP" >"$W/spool/mx.state"
+    OUT=$(EMAIL_MX_PORT=$LP bash "$BIN" server status 2>&1)
+    [[ "$OUT" == *"receiving:  down: mail to @$D cannot come in (another program already holds port $LP)"* ]] \
+      && ok "M3e mx.state down (the local mail server answers on loopback): receiving down" || bad "M3e down" "$(grep receiving <<<"$OUT")"
+    # A mail server on every address (postfix that takes outside mail): the MX
+    # binds nothing at all (setup puts it behind postfix instead), and says down.
+    greeter all "220 mx ESMTP Postfix" ::; AP=$GPORT
+    OAMAIL_CONFIG="$W/m.json" OAMAIL_SPOOL="$W/m4" OAMAIL_MX_PORT=$AP OAMAIL_SUB_PORT="$(free_port)" \
+      "${NODE[@]}" "$ROOT/email/mailserver.ts" 2>"$W/m4.err" & PIDS+=($!)
+    for _ in $(seq 50); do grep -q '^up\|^down' "$W/m4/mx.state" 2>/dev/null && break; sleep 0.1; done
+    [[ "$(cut -f1,3 "$W/m4/mx.state" 2>/dev/null)" == "down	another program already holds port $AP" ]] \
+      && [[ "$(ss -Hltn "sport = :$AP" 2>/dev/null | wc -l)" == 1 ]] \
+      && ok "M4 every address held (postfix on all interfaces): down, and no second listener on that port (no double bind)" || bad "M4 all held" "$(cat "$W/m4/mx.state"; ss -Hltn "sport = :$AP"; cat "$W/m4/mail.log")"
+    # Nobody on the port: the MX takes the wildcard as before.
+    P5=$(free_port)
+    OAMAIL_CONFIG="$W/m.json" OAMAIL_SPOOL="$W/m5" OAMAIL_MX_PORT=$P5 OAMAIL_SUB_PORT="$(free_port)" \
+      "${NODE[@]}" "$ROOT/email/mailserver.ts" 2>"$W/m5.err" & PIDS+=($!)
+    for _ in $(seq 50); do grep -q '^up\|^down' "$W/m5/mx.state" 2>/dev/null && break; sleep 0.1; done
+    [[ "$(cat "$W/m5/mx.state" 2>/dev/null)" == "up	0.0.0.0:$P5" ]] \
+      && ok "M5 port free: the MX listens on 0.0.0.0 as before" || bad "M5 wildcard" "$(cat "$W/m5/mx.state" "$W/m5.err" 2>&1)"
+  else
+    bad "M3-M5 need an address other than loopback on this machine"
+  fi
 else
   bad "M1/M2 need the mail server's parts: cd email && bun install"
 fi
+
+echo "where mx.state says the MX is up (status, setup's receiving check)"
+up_out() { printf '%b' "$1" >"$W/spool/mx.state"; bash -c 'source "$1"; _mx_up_outside' _ "$BIN" 2>/dev/null; }
+U1=$(up_out 'up\t192.0.2.5:25 [2001:db8::5]:25\n'); U2=$(up_out 'up\t[2001:db8::5]:25\n'); U3=$(up_out 'up\t127.0.0.1:2525\n')
+U4=$(up_out 'down\t0.0.0.0:25\tanother program already holds port 25\n'); U5=$(up_out 'up\t0.0.0.0:25\n'); U6=$(up_out 'up\t127.0.0.1:25\n')
+[[ "$U1|$U2|$U3|$U4|$U5|$U6" == "192.0.2.5 25|2001:db8::5 25|||127.0.0.1 25|" ]] \
+  && ok "U1 outside v4 first, v6 alone, behind postfix (none), down (none), the wildcard (probed on loopback), loopback :25 (none)" || bad "U1 mx.state" "$U1|$U2|$U3|$U4|$U5|$U6"
 
 echo
 echo "$PASS passed, $FAIL failed"
