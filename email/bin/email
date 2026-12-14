@@ -179,10 +179,31 @@ _read_secret() {  # <file> <KEY>
 
 _offline() { [[ -e "$LOCAL_ONLY_FILE" ]] && ! grep -qxF email "$LOCAL_ONLY_ALLOW_FILE" 2>/dev/null; }
 
+# DIVE-10628: make ~/.claude/channels/email ONE DIR AT A TIME, each the seat's.
+# A bare `install -d -o <seat> <deep>` makes only the LAST dir the seat's: on a
+# new hire ~/.claude/channels did not exist yet, so it came out root:root 0755,
+# and the app chat (channels/dashboard) could never start on that seat (deaf in
+# the app, every mail-box hire). A channels/ an older run left root's is handed
+# back too. A symlink on the way is refused: root does not write through it.
+_seat_dirs() {  # <agent> <user>: ~/.claude/channels/email, each dir the seat's
+  local user="$2" grp c sub
+  grp=$(id -gn "$user")
+  c="$HOME_ROOT/agent-$1"
+  for sub in .claude channels email; do
+    c="$c/$sub"
+    [[ -L "$c" ]] && fail "$E_VALIDATION" "$c is a symlink; refusing to write the email settings through it"
+    if [[ ! -e "$c" ]]; then
+      install -d -o "$user" -g "$grp" -m 700 "$c"
+    elif [[ "$(stat -c %u "$c")" == 0 && "$user" != root ]]; then
+      chown "$user:$grp" "$c"
+    fi
+  done
+}
+
 _install_cfg() {  # <agent> <json>
   local agent="$1" user dir tmp
   user=$(_agent_user "$agent"); dir=$(_state_dir "$agent")
-  install -d -o "$user" -g "$(id -gn "$user")" -m 700 "$dir"
+  _seat_dirs "$agent" "$user"
   tmp=$(mktemp); printf '%s\n' "$2" >"$tmp"
   install -o "$user" -g "$(id -gn "$user")" -m 600 "$tmp" "$dir/config.json"
   rm -f "$tmp"

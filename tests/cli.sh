@@ -74,6 +74,18 @@ run connect max --address=$AU --provider=google --name=Max
 ! grep -q 'managed-settings' "$BIN" && grep -q '^agent config max set channels=telegram,email$' "$W/log" \
   && ok "A1 the channel goes on through core (which allowlists it); the plugin edits no box file" || bad "A1 via core" "$(cat "$W/log")"
 [[ "$OUT" != *app-pw-1* ]] && ! grep -q app-pw-1 "$W/log" && ok "C4b the password is never printed or passed to core" || bad "C4b password leak"
+# DIVE-10628: C4 ran on a home with no channels/ yet (a new hire). Every dir on
+# the way is the seat's, or its app chat (channels/dashboard) can never start.
+CH="$W/home/agent-max/.claude/channels"
+[[ "$(stat -c '%a %U' "$CH")" == "700 $ME" && "$(stat -c '%a %U' "$CH/email")" == "700 $ME" && "$(stat -c %U "$(dirname "$CH")")" == "$ME" ]] \
+  && ok "C4c the leading dirs a new hire did not have yet (channels/) are the seat's, not root's" || bad "C4c leading dirs" "$(stat -c '%n %a %U' "$(dirname "$CH")" "$CH" "$CH/email")"
+chown root:root "$CH"; chmod 755 "$CH"
+run connect max --address=$A --provider=google --name=Max
+[[ $RC == 0 && "$(stat -c %U "$CH")" == "$ME" ]] && ok "C4d a channels/ an older run left root's is handed back to the seat" || bad "C4d root channels/" "$RC $OUT $(stat -c '%a %U' "$CH")"
+mv "$CH" "$CH.real"; ln -s "$CH.real" "$CH"
+run connect max --address=$A --provider=google --name=Max
+[[ $RC == 3 && "$OUT" == *symlink* ]] && ok "C4e a symlink on the way is refused, root writes nothing through it" || bad "C4e symlink" "$RC $OUT"
+rm -f "$CH"; mv "$CH.real" "$CH"
 
 echo "agent types (DIVE-8464)"
 STUB_TYPE=codex run connect max --address=$A --provider=google
