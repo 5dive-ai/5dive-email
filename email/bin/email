@@ -96,6 +96,9 @@ MAIL_SPOOL="${EMAIL_MAIL_SPOOL:-/var/lib/5dive/mail}"
 APP_NAME_FILE="${EMAIL_APP_NAME_FILE:-/etc/5dive/app-name}"
 API_BASE_FILE="${EMAIL_API_BASE_FILE:-/etc/5dive/api-base}"
 CONNECTORD_ENV="${EMAIL_CONNECTORD_ENV:-/etc/5dive/connectord.env}"
+# DIVE-11025: the box's own key for 5dive's API (BOX_API_TOKEN), next to connectord.env.
+_d="."; [[ "$CONNECTORD_ENV" == */* ]] && _d="${CONNECTORD_ENV%/*}"
+BOX_API_ENV="${EMAIL_BOX_API_ENV:-${_d:-/}/box-api.env}"; unset _d
 # DIVE-9924: a cloud box has no api-base file (only an office box writes one),
 # so 5dive's own API is the default, as the CLI's five_api_base() does.
 FIVE_API_DEFAULT="${EMAIL_API_DEFAULT:-https://api.5dive.com}"
@@ -176,6 +179,19 @@ _read_secret() {  # <file> <KEY>
   v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
   [[ -n "$v" ]] || return 1
   printf '%s' "$v"
+}
+
+# DIVE-11025: the key this box shows 5dive's API, by the same rule as the CLI's
+# _box_api_key_for: box-api.env's BOX_API_TOKEN; connectord.env's CONNECTORD_TOKEN
+# only while box-api.env is absent or holds no key (a box not updated since it
+# came). A box-api.env that is there but cannot be read gives no key at all.
+_box_api_key() {
+  local v
+  if [[ -e "$BOX_API_ENV" ]]; then
+    [[ -r "$BOX_API_ENV" ]] || return 1
+    v=$(_read_secret "$BOX_API_ENV" BOX_API_TOKEN) && { printf '%s' "$v"; return 0; }
+  fi
+  _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN
 }
 
 _offline() { [[ -e "$LOCAL_ONLY_FILE" ]] && ! grep -qxF email "$LOCAL_ONLY_ALLOW_FILE" 2>/dev/null; }
@@ -1059,7 +1075,7 @@ _server_check() {
 # box). Prints the name, or nothing (no answer, or no name could be given).
 _app_mail() {  # <api>: 5dive's GET /server/mail answer, asked as the box
   local tok out
-  tok=$(_read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN) || return 1
+  tok=$(_box_api_key) || return 1
   out=$("$CURL" -fsS -m 20 -H "authorization: Bearer $tok" "${1%/}/server/mail" 2>/dev/null) || return 1
   unset tok
   printf '%s' "$out"
@@ -1397,7 +1413,7 @@ _server_setup() {
     local api; api=$(grep -m1 -E '^https?://[^[:space:]]+$' "$API_BASE_FILE" 2>/dev/null || true)
     [[ -n "$api" ]] || api="$FIVE_API_DEFAULT"
     # The words name no platform: a partner's client reads them too.
-    _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN >/dev/null || fail "$E_NOT_FOUND" "this server is not linked to its account, so its mail cannot be signed"
+    _box_api_key >/dev/null || fail "$E_NOT_FOUND" "this server is not linked to its account, so its mail cannot be signed"
     local from_api=1 answer
     answer=$(_app_mail "$api" || true)
     domain=$(jq -r '.domain // empty' <<<"$answer" 2>/dev/null || true)
@@ -1410,7 +1426,7 @@ _server_setup() {
       (( from_api )) && [[ "$domain" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$ ]] \
         && _domain_ok "$domain" && ! _our_domain "$domain" || fail "$E_NOT_FOUND" "this server has no mail address name yet"
     fi
-    signer=$(jq -n --arg a "$api" --arg t "$CONNECTORD_ENV" '{api:$a, token_file:$t}')
+    signer=$(jq -n --arg a "$api" --arg t "$CONNECTORD_ENV" --arg k "$BOX_API_ENV" '{api:$a, key_file:$k, token_file:$t}')
     # --if-needed (the nightly update and a new agent run it): a mail server already
     # up for this name only gives the agents that have none their address.
     # It never replaces mail the owner runs on a domain of their own.

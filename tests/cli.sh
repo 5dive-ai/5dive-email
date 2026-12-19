@@ -218,6 +218,26 @@ CURL_ANSWER=down EMAIL_CURL="$W/curl" EMAIL_APP_NAME_FILE="$W/app-name" EMAIL_AP
 [[ $RC != 2 && $RC != 4 && "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "N4 a self-hosted box's name file still works when the API is down" || bad "N4 name file" "$RC $OUT"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' EMAIL_CURL="$W/curl" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/none/conn.env" run server setup --5dive-app
 [[ $RC == 4 && "$OUT" == *"not linked to its account"* && "$OUT" != *5dive* ]] && ok "N5 no box token: not linked, in words that name no platform" || bad "N5 no token" "$RC $OUT"
+# DIVE-11025: the box asks the API with box-api.env's key (next to connectord.env); the
+# connectord.env key only while box-api.env is absent or empty; unreadable gives none at all.
+mkdir -p "$W/bx"; printf 'CONNECTORD_TOKEN=dash\n' >"$W/bx/connectord.env"
+bx() { rm -f "$W/etc/server.json"; : >"$W/curl.log"; CURL_ANSWER='{"domain":"great-flint.5dive.app","sending":"ok"}' EMAIL_CURL="$W/curl" EMAIL_APP_NAME_FILE="$W/none/app-name" EMAIL_API_BASE_FILE="$W/none/api-base" EMAIL_CONNECTORD_ENV="$W/bx/connectord.env" run server setup --5dive-app; CL=$(cat "$W/curl.log"); }
+printf 'BOX_API_TOKEN=boxkey\n' >"$W/bx/box-api.env"; bx
+[[ $RC != 2 && $RC != 4 && "$CL" == *"Bearer boxkey "* && "$CL" != *"Bearer dash"* ]] \
+  && ok "K1 box-api.env there: the API is asked with its key, never the connectord.env one" || bad "K1 box key" "$RC $OUT $CL"
+: >"$W/bx/box-api.env"; bx
+[[ $RC != 2 && $RC != 4 && "$CL" == *"Bearer dash "* ]] && ok "K2 box-api.env empty: the connectord.env key, as before" || bad "K2 empty box key" "$RC $OUT $CL"
+rm -f "$W/bx/box-api.env"; bx
+[[ $RC != 2 && $RC != 4 && "$CL" == *"Bearer dash "* ]] && ok "K3 no box-api.env: the connectord.env key, as before" || bad "K3 no box key" "$RC $OUT $CL"
+# K4 as an agent (uid 65534): box-api.env root-only, connectord.env readable to it.
+KX=$(mktemp -d); chmod 755 "$KX"; install -m 755 "$BIN" "$KX/email"
+printf 'BOX_API_TOKEN=boxkey\n' >"$KX/box-api.env"; chmod 600 "$KX/box-api.env"; printf 'CONNECTORD_TOKEN=dash\n' >"$KX/connectord.env"; chmod 644 "$KX/connectord.env"
+kx() { OUT=$(cd / && env -i PATH="$PATH" HOME=/ EMAIL_CONNECTORD_ENV="$KX/connectord.env" setpriv --reuid=65534 --regid=65534 --clear-groups bash -c 'source "$1"; _box_api_key' _ "$KX/email" 2>&1); RC=$?; }
+kx
+[[ $RC != 0 && "$OUT" != *dash* && "$OUT" != *boxkey* ]] && ok "K4 box-api.env there but unreadable: no key at all, never the connectord.env one" || bad "K4 unreadable box key" "$RC $OUT"
+rm -f "$KX/box-api.env"; kx
+[[ $RC == 0 && "$OUT" == dash ]] && ok "K5 the same agent with no box-api.env reads the connectord.env key (K4 is the file, not the agent)" || bad "K5 control" "$RC $OUT"
+rm -rf "$KX" "$W/bx/box-api.env" "$W/etc/server.json"
 # Partner mail: a partner's box is named under the partner's mail domain, by the API only.
 rm -f "$W/etc/server.json"
 CURL_ANSWER='{"domain":"calm-lake.mail.example","sending":"ok"}' cloud run server setup --5dive-app
