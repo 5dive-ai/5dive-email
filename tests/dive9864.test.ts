@@ -1,11 +1,11 @@
 // DIVE-9864 — <agent>@<name>.5dive.app: the box sends the header block and a
 // hash of the body to 5dive, which signs and counts. Node builtins only.
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { relaxedBodyHash, splitMail, signVia, reportVia, signerWhy, isBoxAppName, outsideSendBlock, type Signer } from '../email/mail.ts'
+import { relaxedBodyHash, splitMail, signVia, reportVia, signerAuth, signerWhy, isBoxAppName, outsideSendBlock, type Signer } from '../email/mail.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'dive9864-'))
 const tokenFile = join(dir, 'connectord.env')
@@ -128,5 +128,43 @@ describe("Partner mail: a partner's mail domain, signed centrally", () => {
     const r = await signVia({ api: 'https://api.example.com', token_file: '/nonexistent/conn.env' }, 'ann', 'a@example.com', Buffer.from('From: ann@calm-lake.mail.example\r\n\r\nhi\r\n'), (async () => { throw new Error('no call expected') }) as unknown as typeof fetch)
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.why).not.toMatch(/5dive/i)
+  })
+})
+
+// DIVE-11025: the API is asked with box-api.env's key (next to connectord.env, or key_file);
+// the connectord.env key only while box-api.env is absent or empty; unreadable gives none.
+describe("the box's key for the API", () => {
+  const kd = join(dir, 'k11025'); mkdirSync(kd)
+  const conn = join(kd, 'connectord.env'); writeFileSync(conn, 'CONNECTORD_TOKEN=dash\n')
+  const box = join(kd, 'box-api.env')
+  const K: Signer = { api: 'https://api.example.com', token_file: conn }
+  test('box-api.env next to connectord.env wins, also for a server.json with no key_file', async () => {
+    writeFileSync(box, 'BOX_API_TOKEN="boxkey"\n')
+    expect(signerAuth(K)).toBe('Bearer boxkey')
+    const calls: Call[] = []
+    await signVia(K, 'felix', 'a@example.com', MAIL, fakeFetch(200, { signature: 'DKIM-Signature: v=1' }, calls))
+    expect(calls.length).toBe(1)
+    expect(JSON.stringify(calls[0])).toContain('Bearer boxkey')
+    expect(JSON.stringify(calls[0])).not.toContain('dash')
+  })
+  test('key_file names it when set', () => {
+    const other = join(kd, 'other.env'); writeFileSync(other, 'BOX_API_TOKEN=elsewhere\n')
+    expect(signerAuth({ ...K, key_file: other })).toBe('Bearer elsewhere')
+  })
+  test('box-api.env empty or with no key: the connectord.env key', () => {
+    writeFileSync(box, ''); expect(signerAuth(K)).toBe('Bearer dash')
+    writeFileSync(box, 'BOX_API_TOKEN=\nOTHER=1\n'); expect(signerAuth(K)).toBe('Bearer dash')
+  })
+  test('no box-api.env: the connectord.env key', () => {
+    expect(signerAuth({ ...K, key_file: join(kd, 'absent.env') })).toBe('Bearer dash')
+  })
+  test('box-api.env there but unreadable: no key at all, and nothing is sent', async () => {
+    const locked = join(kd, 'locked.env'); writeFileSync(locked, 'BOX_API_TOKEN=boxkey\n'); chmodSync(locked, 0)
+    const unreadable = process.getuid?.() === 0 ? kd : locked // root reads any file; a directory stands in
+    expect(signerAuth({ ...K, key_file: unreadable })).toBeNull()
+    const calls: Call[] = []
+    const r = await signVia({ ...K, key_file: unreadable }, 'felix', 'a@example.com', MAIL, fakeFetch(200, {}, calls))
+    expect(r.ok === false && r.code).toBe(451)
+    expect(calls.length).toBe(0)
   })
 })

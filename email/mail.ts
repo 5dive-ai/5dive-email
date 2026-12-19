@@ -739,7 +739,9 @@ export function doorSlotFree(s: State, now = Date.now(), every = DOOR_EVERY_MS):
 // first (20 a day per agent, 100 per server, one recipient per mail). Only the
 // header block and a hash of the body leave the box, never the body. Why the
 // API and not the box: 5dive-api src/lib/agent-mail.ts.
-export type Signer = { api: string; token_file: string }
+// DIVE-11025: key_file is the box's own key for the API (box-api.env, BOX_API_TOKEN); a server.json
+// written before it has none, and then it is box-api.env next to token_file (connectord.env).
+export type Signer = { api: string; token_file: string; key_file?: string }
 export type Signed = { ok: true; raw: Buffer } | { ok: false; code: number; why: string }
 
 /** The header block (no trailing blank line) and the body of a raw mail. */
@@ -759,9 +761,25 @@ export function relaxedBodyHash(body: Buffer): string {
   return createHash('sha256').update(Buffer.from(canon, 'latin1')).digest('base64')
 }
 
-function signerAuth(s: Signer): string | null {
+function envValue(text: string, key: string): string {
+  return new RegExp(`^${key}=(.+)$`, 'm').exec(text)?.[1]?.trim().replace(/^["']|["']$/g, '') ?? ''
+}
+
+/** The key this box shows the API (DIVE-11025, the CLI's rule): box-api.env's BOX_API_TOKEN; the
+ * CONNECTORD_TOKEN of token_file only while box-api.env is absent or holds no key. A box-api.env
+ * that is there but cannot be read gives no key at all. */
+export function signerAuth(s: Signer): string | null {
+  const keyFile = s.key_file || join(dirname(s.token_file), 'box-api.env')
+  let k = ''
   try {
-    const t = /^CONNECTORD_TOKEN=(.+)$/m.exec(readFileSync(s.token_file, 'utf8'))?.[1]?.trim().replace(/^["']|["']$/g, '')
+    k = envValue(readFileSync(keyFile, 'utf8'), 'BOX_API_TOKEN')
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return null
+  }
+  if (k) return `Bearer ${k}`
+  try {
+    const t = envValue(readFileSync(s.token_file, 'utf8'), 'CONNECTORD_TOKEN')
     return t ? `Bearer ${t}` : null
   } catch {
     return null
