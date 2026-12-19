@@ -1057,12 +1057,27 @@ _server_check() {
 
 # DIVE-9924: this server's <name>.5dive.app from 5dive (GET /server/mail, as the
 # box). Prints the name, or nothing (no answer, or no name could be given).
-_app_domain() {  # <api>
+_app_mail() {  # <api>: 5dive's GET /server/mail answer, asked as the box
   local tok out
   tok=$(_read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN) || return 1
   out=$("$CURL" -fsS -m 20 -H "authorization: Bearer $tok" "${1%/}/server/mail" 2>/dev/null) || return 1
   unset tok
+  printf '%s' "$out"
+}
+_app_domain() {  # <api>
+  local out; out=$(_app_mail "$1") || return 1
   jq -r '.domain // empty' <<<"$out" 2>/dev/null
+}
+# DIVE-11008 (teal-fox intrusion): the box's reverse DNS named it (<name>.5dive.app), which told anyone
+# holding its IP which box it was. 5dive now keeps the provider's own reverse DNS name on the IP
+# (static.<ip>.clients.your-server.de on Hetzner) and says it as `helo`; the mail server greets with
+# it, so greeting and reverse DNS agree. Taken only as a plain host name of two labels or more, never
+# one of 5dive's own; anything else (an older API, a refused read) greets with the domain, as before.
+_helo_ok() {  # <name>
+  local h="$1"
+  [[ "${#h}" -le 253 && "$h" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || return 1
+  [[ "$h" =~ (^|\.)5dive\.(com|ai|app)$ ]] && return 1
+  return 0
 }
 
 # Every agent here gets <agent>@<domain>. `new`: only those without that address yet.
@@ -1373,7 +1388,7 @@ _server_setup() {
   # DIVE-9864: every agent at <agent>@<this box's name>.5dive.app. 5dive signs
   # and counts each outgoing mail (20 a day per agent, 100 per server), so the
   # box makes no key and needs no DNS of its own.
-  local signer=null
+  local signer=null app_helo=""
   if (( app )); then
     [[ -z "$domain$rh$preset" ]] || fail "$E_USAGE" "--5dive-app takes no --domain or relay: the address is this server's own name"
     # DIVE-9924: a cloud box holds neither /etc/5dive/app-name (only a self-hosted
@@ -1383,8 +1398,11 @@ _server_setup() {
     [[ -n "$api" ]] || api="$FIVE_API_DEFAULT"
     # The words name no platform: a partner's client reads them too.
     _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN >/dev/null || fail "$E_NOT_FOUND" "this server is not linked to its account, so its mail cannot be signed"
-    local from_api=1
-    domain=$(_app_domain "$api" || true)
+    local from_api=1 answer
+    answer=$(_app_mail "$api" || true)
+    domain=$(jq -r '.domain // empty' <<<"$answer" 2>/dev/null || true)
+    app_helo=$(jq -r '.helo // empty' <<<"$answer" 2>/dev/null || true)
+    _helo_ok "$app_helo" || app_helo=""
     [[ -n "$domain" ]] || { from_api=0; domain=$(sed -n 's/^NAME=//p' "$APP_NAME_FILE" 2>/dev/null | head -1 || true); }
     # Partner mail: a partner's box is named under the partner's mail domain (<name>.mail.example), and only
     # the API says so (the name file is 5dive.app's self-hosted path). Never a 5dive domain but 5dive.app.
@@ -1411,8 +1429,10 @@ _server_setup() {
     # DIVE-9964: the name is known and nothing refused it: the rest (installing, every agent's
     # address and restart) runs in the background, and this call returns at once.
     if (( detach )); then _setup_detach "$if_needed"; return 0; fi
+    # DIVE-11008: and greeting with the name it should (a box set up before greets with its 5dive name: redone once).
     if (( if_needed )) && [[ -r "$MAIL_ETC/server.json" ]] \
        && [[ "$(jq -r 'if .signer then .domain else "" end' "$MAIL_ETC/server.json" 2>/dev/null)" == "$domain" ]] \
+       && [[ "$(jq -r '.hostname // empty' "$MAIL_ETC/server.json" 2>/dev/null)" == "${app_helo:-$domain}" ]] \
        && "$SYSTEMCTL" is-active --quiet "$UNIT" 2>/dev/null && _mx_receiving; then
       _app_give_addresses "$domain" new
       return 0
@@ -1497,8 +1517,9 @@ _server_setup() {
   fi
   local tmp; tmp=$(mktemp)
   local agents='{}'; [[ -r "$MAIL_ETC/server.json" ]] && agents=$(jq -c '.agents // {}' "$MAIL_ETC/server.json")
-  jq -n --arg d "$domain" --arg h "mail.$domain" --arg k "$key" --arg s "$sel" --argjson r "$relay" --argjson ag "$agents" --argjson sg "$signer" \
-    '{domain:$d, hostname:$h, agents:$ag} + (if $sg == null then {dkim:{selector:$s, key:$k}} else {hostname:$d, signer:$sg} end) + (if $r == null then {} else {relay:$r} end)' >"$tmp"
+  # DIVE-11008: a 5dive-signed box greets with its IP's reverse DNS name (app_helo), else its domain.
+  jq -n --arg d "$domain" --arg h "mail.$domain" --arg hh "${app_helo:-$domain}" --arg k "$key" --arg s "$sel" --argjson r "$relay" --argjson ag "$agents" --argjson sg "$signer" \
+    '{domain:$d, hostname:$h, agents:$ag} + (if $sg == null then {dkim:{selector:$s, key:$k}} else {hostname:$hh, signer:$sg} end) + (if $r == null then {} else {relay:$r} end)' >"$tmp"
   install -m 600 "$tmp" "$MAIL_ETC/server.json"; rm -f "$tmp"
 
   local exec h p
