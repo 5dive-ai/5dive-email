@@ -210,16 +210,6 @@ CURL_ANSWER='{"domain":"great-flint.5dive.app","sending":"ok"}' cloud run server
 [[ $RC != 2 && $RC != 4 && "$OUT" == *"Installing OpenAgent Mail"* ]] \
   && grep -qF -- "-H authorization: Bearer t https://api.5dive.com/server/mail" "$W/curl.log" \
   && ok "N1 setup --5dive-app with neither file: asks 5dive's API (the default) for the name, as the box, and goes on to install" || bad "N1 cloud setup" "$RC $OUT $(cat "$W/curl.log")"
-[[ "$(jq -r .hostname "$W/etc/server.json")" == great-flint.5dive.app ]] && ok "N1a an API that says no helo: the server greets with its domain, as before" || bad "N1a no helo" "$(cat "$W/etc/server.json")"
-# DIVE-11008 (teal-fox intrusion): the IP's reverse DNS is the provider's own name now, and the server greets with it.
-HELO11008=static.4.2.0.192.clients.your-server.de
-CURL_ANSWER="{\"domain\":\"great-flint.5dive.app\",\"helo\":\"$HELO11008\",\"sending\":\"ok\"}" cloud run server setup --5dive-app
-[[ "$(jq -r .hostname "$W/etc/server.json")" == "$HELO11008" && "$(jq -r .domain "$W/etc/server.json")" == great-flint.5dive.app ]] \
-  && ok "N1b the API's helo (the provider's reverse DNS name) is what the server greets with; the address keeps its domain" || bad "N1b helo" "$(cat "$W/etc/server.json")"
-for h in teal-fox.5dive.app mail.5dive.com localhost 'a b.example' 'x;rm.example' ''; do
-  CURL_ANSWER="$(jq -nc --arg h "$h" '{domain:"great-flint.5dive.app", helo:$h, sending:"ok"}')" cloud run server setup --5dive-app
-  [[ "$(jq -r .hostname "$W/etc/server.json")" == great-flint.5dive.app ]] && ok "N1c helo '$h' is never greeted with: the domain instead" || bad "N1c helo $h" "$(cat "$W/etc/server.json")"
-done
 CURL_ANSWER='{"domain":null,"sending":"no_name"}' cloud run server setup --5dive-app
 [[ $RC == 4 && "$OUT" == *"this server has no mail address name yet"* && ! -e "$W/etc/server.json" ]] && ok "N2 5dive gives no name: exit 4 in words, never a silent exit 2" || bad "N2 no name" "$RC $OUT"
 CURL_ANSWER=down cloud run server setup --5dive-app
@@ -372,11 +362,6 @@ jq '.address = "max@example.com"' "$CFG" >"$W/c" && cat "$W/c" >"$CFG"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
 [[ $RC == 0 && "$OUT" == *"0 agent(s) got an address now, 1 had one already."* && "$(jq -r .address "$CFG")" == "max@example.com" ]] \
   && ok "N8b an agent on the firm's mailbox keeps it" || bad "N8b firm mailbox" "$RC $OUT"
-# DIVE-11008: a box set up before greets with its 5dive name; once the API says a helo, the nightly run redoes it once.
-CURL_ANSWER="{\"domain\":\"great-flint.5dive.app\",\"helo\":\"$HELO11008\"}" STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
-[[ "$OUT" == *"Installing OpenAgent Mail"* && "$(jq -r .hostname "$W/etc/server.json")" == "$HELO11008" ]] \
-  && ok "N8d mail on for this name but greeting with the 5dive name: --if-needed sets it up again on the helo" || bad "N8d helo change" "$RC $OUT $(cat "$W/etc/server.json")"
-jq '.domain = "great-flint.5dive.app" | .hostname = "great-flint.5dive.app" | del(.dkim) | .signer = {api:"https://api.5dive.com", token_file:"/x"}' "$W/server.json.keep2" >"$W/etc/server.json"
 cp "$W/server.json.keep2" "$W/etc/server.json"
 CURL_ANSWER='{"domain":"great-flint.5dive.app"}' STUB_AGENTS=max EMAIL_SYSTEMCTL="$W/systemctl2" cloud run server setup --5dive-app --if-needed
 [[ $RC == 0 && "$OUT" == *"mail is on example.com"*"left as it is"* && "$(jq -r .domain "$W/etc/server.json")" == example.com && "$OUT" != *"Installing"* ]] \

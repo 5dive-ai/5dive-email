@@ -189,5 +189,35 @@ run server setup --5dive-app --if-needed --detach
 [[ $RC == 0 && "$OUT" == *"mail is on ai.firm.com: left as it is."* && ! -s "$RUN_LOG" ]] \
   && ok "L10 the owner's own domain (ai.firm.com) is still left as it is" || bad "L10 own" "$RC $OUT"
 
+echo "DIVE-11008: the mail server greets with the IP's own reverse DNS name, not the box's 5dive name"
+# teal-fox intrusion: the IP's reverse DNS was teal-fox.5dive.app, which named the box to anyone
+# holding its IP. 5dive keeps the provider's own name on the IP now and says it as `helo`.
+# These arms run the whole setup (this file installs for real), so server.json is what is graded.
+HELO=static.4.2.0.192.clients.your-server.de
+signed() { jq -n --arg d "$D" --arg h "$1" '{domain:$d, hostname:$h, agents:{}, signer:{api:"https://api.5dive.com", token_file:"/x"}}' >"$W/etc/server.json"; }
+host() { jq -r .hostname "$W/etc/server.json" 2>/dev/null; }
+rm -f "$W/etc/server.json"
+CURL_ANSWER="{\"domain\":\"$D\"}" run server setup --5dive-app
+[[ $RC == 0 && "$(host)" == "$D" ]] && ok "H1 an API that says no helo (an older one): the server greets with its domain, as before" || bad "H1 no helo" "$RC $OUT $(cat "$W/etc/server.json" 2>&1)"
+rm -f "$W/etc/server.json"
+CURL_ANSWER="{\"domain\":\"$D\",\"helo\":\"$HELO\"}" run server setup --5dive-app
+[[ $RC == 0 && "$(host)" == "$HELO" && "$(jq -r .domain "$W/etc/server.json")" == "$D" ]] && grep -qx "Environment=OAMAIL_CONFIG=$W/etc/server.json" "$W/systemd/5dive-mail.service" \
+  && ok "H2 the API's helo (the provider's reverse DNS name) is what the server greets with; addresses keep $D" || bad "H2 helo" "$RC $OUT $(cat "$W/etc/server.json" 2>&1)"
+for h in teal-fox.5dive.app mail.5dive.com localhost 'a b.example' 'x;rm.example' ''; do
+  rm -f "$W/etc/server.json"
+  CURL_ANSWER="$(jq -nc --arg d "$D" --arg h "$h" '{domain:$d, helo:$h}')" run server setup --5dive-app
+  [[ $RC == 0 && "$(host)" == "$D" ]] && ok "H3 helo '$h' is never greeted with: the domain instead" || bad "H3 helo $h" "$RC $OUT $(cat "$W/etc/server.json" 2>&1)"
+done
+signed "$D"
+CURL_ANSWER="{\"domain\":\"$D\",\"helo\":\"$HELO\"}" run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" == *"Installing OpenAgent Mail"* && "$(host)" == "$HELO" ]] && grep -qx 'restart 5dive-mail' "$CTL_LOG" \
+  && ok "H4 a box set up before greets with its 5dive name: the nightly --if-needed sets it up again on the helo and restarts the server" || bad "H4 helo change" "$RC $OUT $(cat "$W/etc/server.json")"
+CURL_ANSWER="{\"domain\":\"$D\",\"helo\":\"$HELO\"}" run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" != *"Installing"* && "$(host)" == "$HELO" ]] && ! grep -q '^restart 5dive-mail' "$CTL_LOG" \
+  && ok "H5 run again: already greeting with the helo, nothing reinstalled or restarted" || bad "H5 again" "$RC $OUT"
+CURL_ANSWER="{\"domain\":\"$D\"}" run server setup --5dive-app --if-needed
+[[ $RC == 0 && "$OUT" == *"Installing OpenAgent Mail"* && "$(host)" == "$D" ]] \
+  && ok "H6 the API stops saying a helo: --if-needed goes back to greeting with the domain" || bad "H6 back" "$RC $OUT"
+
 echo "$PASS passed, $FAIL failed"
 (( FAIL == 0 ))
