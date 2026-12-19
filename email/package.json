@@ -1,6 +1,6 @@
 {
   "name": "@5dive/email-plugin",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "license": "MIT",
   "type": "module",
   "bin": "./server.ts",
