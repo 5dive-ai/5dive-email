@@ -246,17 +246,23 @@ _seat_dirs() {  # <agent> <user>: ~/.claude/channels/email, each dir the seat's
 # DIVE-11276: the owner's settings live in OWNER_DIR/<agent>/email.json, root's,
 # readable by that agent. config.json keeps a copy for an older plugin; once the
 # record exists nothing reads these keys from config.json (mail.ts withOwner).
-# The record is made from config.json ONCE, and only when the CLI keeps the
-# owner's answers there too (`people knock store`; an older CLI refuses it).
+# All of it only when the CLI keeps the owner's answers there too (`people knock
+# store`; an older CLI refuses the word, and config.json stays in force).
+# The agents' own files are taken over ONCE PER BOX, at the update, for agents
+# root itself knows to be connected; OWNER_DONE says it happened. From then on an
+# agent with no record has the default settings, whatever its own files say.
 OWNER_KEYS='["approve_new","approve_inbound","allowed","daily_cap","free_domains","check_sender","trusted_authserv_id","exchange"]'
+OWNER_DONE="$OWNER_DIR/.email-taken-over"   # mail.ts OWNER_DONE
+OWNER_ON=0   # 1 = this box keeps the owner's record (_owner_migrate)
 _owner_file() { printf '%s/%s/email.json' "$OWNER_DIR" "$1"; }
 _eff() {  # <agent>: its config with the owner's settings from the record
   local cfg f; cfg=$(_cfg "$1"); f=$(_owner_file "$1")
   if [[ -e "$f" ]]; then
     { [[ -r "$cfg" ]] && cat "$cfg" || echo '{}'; } | jq --argjson k "$OWNER_KEYS" --slurpfile o "$f" \
       'with_entries(select(.key as $x | $k | index([$x]) | not)) + (($o[0].settings // {}) | with_entries(select(.value != null)))'
-  elif [[ -r "$cfg" ]]; then cat "$cfg"
-  else echo '{}'; fi
+  elif [[ ! -r "$cfg" ]]; then echo '{}'
+  elif (( OWNER_ON )); then jq --argjson k "$OWNER_KEYS" 'with_entries(select(.key as $x | $k | index([$x]) | not))' "$cfg"
+  else cat "$cfg"; fi
 }
 _owner_write() {  # <agent> <config json> <known json>
   local f tmp; f=$(_owner_file "$1")
@@ -270,22 +276,42 @@ _owner_put() {  # <agent> <config json>: the settings the owner's side just wrot
   local f; f=$(_owner_file "$1"); [[ -e "$f" ]] || return 0
   _owner_write "$1" "$2" "$(jq -c '.known // []' "$f" 2>/dev/null || echo '[]')" || fail "$E_VALIDATION" "could not write $f"
 }
-_owner_migrate() {  # every connected agent that has no record yet
+_owner_make() {  # <agent> <config json> <known json>: its first record
+  [[ -d "$OWNER_DIR/$1/answers/email" ]] || "$FIVEDIVE_BIN" people knock store "$1" --channel=email >/dev/null 2>&1 || return 1
+  [[ -d "$OWNER_DIR/$1/answers/email" ]] && _owner_write "$1" "$2" "$3"
+}
+# Is this agent on email, by what root wrote down? Never by the agent's own files.
+# A Microsoft sign-in leaves no secret with root, so the CLI's channel list counts too.
+_owner_proof() {  # <agent>: 0 yes, 1 no, 2 could not ask
+  local info rc=0
+  [[ -s "$(_connector "$1")" ]] && return 0
+  jq -e --arg a "$1" '.agents[$a]' "$MAIL_ETC/server.json" >/dev/null 2>&1 && return 0
+  info=$("$FIVEDIVE_BIN" agent info "$1" --json 2>/dev/null) || rc=$?
+  (( rc == E_NOT_FOUND )) && return 1
+  (( rc == 0 )) && info=$(jq -er '.data // . | .channels // "none"' <<<"$info" 2>/dev/null) || return 2
+  [[ ",$info," == *",email,"* ]]
+}
+_owner_migrate() {  # sets OWNER_ON; the one takeover of the agents' own files
+  [[ -e "$OWNER_DONE" ]] && { OWNER_ON=1; return 0; }
   [[ $EUID -eq 0 ]] || return 0
-  local c ag kn todo=()
+  # Named no agent, a CLI with the store answers with its usage line, an older one with "unknown".
+  local c d ag kn rc missed=0
+  c=$("$FIVEDIVE_BIN" people knock store --channel=email 2>&1) || true
+  [[ "$c" == *"5dive people knock store <agent>"* ]] || return 0
+  OWNER_ON=1
   for c in "$HOME_ROOT"/agent-*/.claude/channels/email/config.json; do
-    [[ -f "$c" ]] || continue
+    [[ -f "$c" && ! -L "$c" ]] || continue
     ag=${c#"$HOME_ROOT"/agent-}; ag=${ag%%/*}
-    _name_ok "$ag" && [[ ! -e "$(_owner_file "$ag")" ]] && jq -e 'type == "object" and .address' "$c" >/dev/null 2>&1 && todo+=("$ag")
-  done
-  (( ${#todo[@]} )) || return 0
-  "$FIVEDIVE_BIN" people knock store "${todo[@]}" --channel=email >/dev/null 2>&1 || return 0
-  for ag in "${todo[@]}"; do
-    [[ -d "$OWNER_DIR/$ag/answers/email" ]] || continue
+    _name_ok "$ag" && [[ ! -e "$(_owner_file "$ag")" ]] && jq -e 'type == "object" and .address' "$c" >/dev/null 2>&1 || continue
+    rc=0; _owner_proof "$ag" || rc=$?
+    (( rc == 1 )) && continue
     # Who it already mails with: everyone it knows today, so no running thread stops.
-    kn=$(jq -c '[(.known // [])[], (.approved // [])[] | strings] | unique | .[-5000:]' "$(_state_dir "$ag")/state.json" 2>/dev/null) || kn='[]'
-    _owner_write "$ag" "$(jq -c . "$(_cfg "$ag")")" "${kn:-[]}" || warn "could not make the owner's record for $ag"
+    d="${c%/*}/state.json"; kn='[]'
+    [[ -f "$d" && ! -L "$d" ]] && { kn=$(jq -c '[(.known // [])[], (.approved // [])[] | strings] | unique | .[-5000:]' "$d" 2>/dev/null) || kn='[]'; }
+    (( rc == 0 )) && _owner_make "$ag" "$(jq -c . "$c")" "${kn:-[]}" || { missed=1; warn "could not make the owner's record for $ag; trying again at the next email command"; }
   done
+  (( missed )) && return 0
+  { [[ -d "$OWNER_DIR" ]] || install -d -m 711 "$OWNER_DIR"; } && (umask 022; : >"$OWNER_DONE") || warn "could not write $OWNER_DONE"
 }
 
 _install_cfg() {  # <agent> <json>
@@ -297,8 +323,14 @@ _install_cfg() {  # <agent> <json>
   rm -f "$tmp"
 }
 
-# A connect: the settings in this json were kept from the record or named by the owner.
-_install_owned() { _install_cfg "$1" "$2"; _owner_put "$1" "$2"; _owner_migrate; }
+# A connect: the settings in this json were kept from the record or named by the
+# owner. The record comes first: no agent is on email here without one.
+_install_owned() {
+  if (( OWNER_ON )) && [[ ! -e "$(_owner_file "$1")" ]]; then
+    _owner_make "$1" "$2" '[]' || fail "$E_VALIDATION" "could not make the owner's record for $1, so its email is not connected. Try again."
+  fi
+  _install_cfg "$1" "$2"; _owner_put "$1" "$2"
+}
 _channel_on() {  # <agent> <info json>
   local agent="$1" chans next
   # Core turns the channel on from the manifest, and adds it to the box's
@@ -933,8 +965,9 @@ email_disconnect() {
     jq --arg a "$agent" 'del(.agents[$a])' "$MAIL_ETC/server.json" >"$tmp" && install -m 600 "$tmp" "$MAIL_ETC/server.json"; rm -f "$tmp"
   fi
   rm -f "$(_state_dir "$agent")/config.json" "$(_connector "$agent")" "$(_ms_pending "$agent")"
-  # The owner's settings go when the owner disconnects; after an agent's own disconnect they wait for the next connect.
-  [[ -n "$(_caller_seat)" ]] || rm -f "$(_owner_file "$agent")"
+  # The owner's settings, and who it mailed with, go when the owner disconnects: the next connect
+  # starts from the defaults. After an agent's own disconnect they wait for the next connect.
+  [[ -n "$(_caller_seat)" ]] || rm -f "$(_owner_file "$agent")" "$MAIL_SPOOL/known/$agent.json"
   _agent_note_off "$agent"
   email_audit disconnect "$agent"
   echo "$agent is off email. The mailbox password or Microsoft sign-in is deleted from this server; mail already received stays in its files."
@@ -943,6 +976,7 @@ email_disconnect() {
 _cfg_set() {  # <agent> <jq filter> [jq args...] — rewrite the agent's config, keeping its owner and mode
   local agent="$1" f="$2"; shift 2
   local cfg; cfg=$(_cfg "$agent"); [[ -r "$cfg" ]] || fail "$E_NOT_FOUND" "$agent has no email yet"
+  (( ! OWNER_ON )) || [[ -e "$(_owner_file "$agent")" ]] || fail "$E_NOT_FOUND" "$agent has no email yet"
   local tmp; tmp=$(mktemp)
   jq "$@" "$f" <<<"$(_eff "$agent")" >"$tmp" && [[ -s "$tmp" ]] || { rm -f "$tmp"; fail "$E_VALIDATION" "could not change $cfg"; }
   _owner_put "$agent" "$(cat "$tmp")"

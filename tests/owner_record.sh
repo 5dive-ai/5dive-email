@@ -14,10 +14,13 @@ mkdir -p "$W/home/agent-max/.claude" "$W/conn" "$W/etc" "$W/spool"
 cat >"$W/5dive" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
-  "agent info") [[ "$3" == max ]] || exit 4; echo '{"ok":true,"data":{"name":"max","type":"claude","channels":"telegram"}}' ;;
+  "agent info") [[ -e "$STUB_NEW.down" ]] && exit 1; [[ "$3" =~ ^(max|kim|lee|ada)$ ]] || exit 4
+    ch=telegram; [[ "$3" == lee ]] && ch=telegram,email   # lee: a Microsoft sign-in, no secret with root
+    echo '{"ok":true,"data":{"name":"'"$3"'","type":"claude","channels":"'"$ch"'"}}' ;;
   "people knock") # what a CLI with the store does; an older one refuses the word
-    [[ -e "$STUB_NEW" && "$3" == store ]] || exit 2
-    shift 3; for a in "$@"; do [[ "$a" == --* ]] || mkdir -p "$EMAIL_OWNER_DIR/$a/answers/email"; done ;;
+    [[ -e "$STUB_NEW" && "$3" == store ]] || { echo "unknown knock command: $3 (file|answer)" >&2; exit 2; }
+    shift 3; [[ "$*" == --channel=email ]] && { echo "usage: 5dive people knock store <agent>... --channel=<plugin channel>" >&2; exit 2; }
+    for a in "$@"; do [[ "$a" == --* ]] || mkdir -p "$EMAIL_OWNER_DIR/$a/answers/email"; done ;;
 esac
 exit 0
 STUB
@@ -44,6 +47,13 @@ run allow max $C; run cap max 30
 
 seq -f 'someone-%g@example.org' 6000 | jq -R . | jq -sc '{known: ., approved: ["yes@example.net"], held: {"h1": {}}}' >"$DIR/state.json"
 SUM=$(md5sum <"$DIR/state.json"); touch "$STUB_NEW"
+# Beside max: lee is on email by Microsoft; ada never was, but has the same files.
+for a in lee ada; do
+  D="$W/home/agent-$a/.claude/channels/email"; mkdir -p "$D"
+  jq '.approve_inbound = false' "$CFG" >"$D/config.json"; echo '{"known":["old@example.org"]}' >"$D/state.json"
+done
+touch "$STUB_NEW.down"; run status max; DOWN="$RC $(echo "$W"/owner/{.email-taken-over,*/email.json})"
+MARK=$([[ -e "$W/owner/.email-taken-over" ]] && echo yes || echo no); rm "$STUB_NEW.down"
 run status max
 [[ $RC == 0 && "$(stat -c '%a %U' "$REC")" == "644 root" && "$(own)" == "{\"allowed\":[\"$C\"],\"daily_cap\":30}" && "$(jq '.known | length' "$REC")" == 5000 \
    && "$(jq -c '.known | index(["yes@example.net"]) != null' "$REC")" == true && "$(md5sum <"$DIR/state.json")" == "$SUM" ]] \
@@ -73,6 +83,45 @@ seat disconnect max; RC1=$RC; printf 'EMAIL_PASSWORD=app-pw-1\n' >"$W/conn/email
 S=$(own); run disconnect max
 [[ $RC1 == 0 && "$S" == "$SUM" && $RC == 0 && ! -e "$REC" && -d "$W/owner/max/answers/email" ]] \
   && ok "R6 an agent's disconnect and connect leave the owner's settings; the owner's own disconnect clears them, not the answers" || bad "R6 disconnect" "$RC1 $RC $OUT $S / $SUM"
+
+[[ "$DOWN" == "0 $W/owner/.email-taken-over $W/owner/max/email.json" && "$MARK" == no && -f "$W/owner/.email-taken-over" && "$(stat -c '%a %U' "$W/owner/.email-taken-over")" == "644 root" \
+   && "$(jq -c '[.settings.approve_inbound,.known]' "$W/owner/lee/email.json")" == '[false,["old@example.org"]]' && ! -e "$W/owner/ada" ]] \
+  && ok "R8 the update takes over only agents root knows to be on email, and is done only when each of them could be asked about" || bad "R8 proof" "$DOWN $(ls -AR "$W/owner")"
+
+# R9: after the update an agent without a record starts from the defaults.
+# What its own files say (every setting loosened) counts for nothing.
+STRICT='["on","on","on",50,[]]'
+loose() { # <agent>
+  local d="$W/home/agent-$1/.claude/channels/email"; mkdir -p "$d"
+  echo '{"address":"x@x.example","mode":"imap","smtp":{},"approve_new":false,"approve_inbound":false,"check_sender":false,"daily_cap":9999,"allowed":["@example.net"],"trusted_authserv_id":"mx.example.net","exchange":true,"free_domains":["example.net"]}' >"$d/config.json"
+  echo '{"known":["k@example.net"],"approved":["a@example.net"]}' >"$d/state.json"
+}
+sta()  { FIVEDIVE_JSON_MODE=1 bash "$BIN" status "$1" 2>/dev/null | jq -c '.data | [.gate,.inbound_gate,.sender_check,.daily_cap,.allowed]'; }
+rec()  { jq -cS . "$W/owner/$1/email.json" 2>&1; }
+pw()   { printf 'EMAIL_PASSWORD=app-pw-1\n' >"$W/conn/email-$1.env"; }
+NONE='{"known":[],"settings":{}}'
+arm() { # <name> <agent> <who connects: run|seat>
+  local a="$2" s0 s1 rc1
+  loose "$a"; seat status "$a"; s0="$(sta "$a") $([[ -e "$W/owner/$a/email.json" ]] && echo made)"
+  seat gate "$a" on; loose "$a"; pw "$a"; "$3" connect "$a" --address=$A --provider=google; rc1=$RC; s1=$(sta "$a")
+  [[ "$s0" == "$STRICT " && $rc1 == 0 && "$s1" == "$STRICT" && "$(rec "$a")" == "$NONE" ]] && ok "$1" || bad "$1" "$s0 / $rc1 $OUT / $s1 / $(rec "$a")"
+}
+arm "R9a never connected, then the owner's connect: default settings, nobody known" ada run
+arm "R9b never connected, then its own connect: the same" kim seat
+pw max; run connect max --address=$A --provider=google; run gate max off; mkdir -p "$W/spool/known"; echo '["k@example.net"]' >"$W/spool/known/max.json"
+run disconnect max; [[ ! -e "$W/spool/known/max.json" ]] && ok "R9c the owner's disconnect also forgets who the mail server let through" || bad "R9c known"
+arm "R9d after the owner's disconnect, then the owner's connect: the same" max run
+run disconnect max
+arm "R9e after the owner's disconnect, then its own connect: the same" max seat
+loose zoe; pw zoe; run gate zoe off
+[[ $RC == 4 && ! -e "$W/owner/zoe" ]] && ok "R9f no record: there is no email to change settings on" || bad "R9f" "$RC $OUT"
+run disconnect max
+
+# The check that R9 can fail: the takeover on every run, by the agent's own file.
+sed -e 's#^  \[\[ -e "$OWNER_DONE" \]\] .*#  :#' -e 's#^    rc=0; _owner_proof .*#    rc=0#' "$BIN" >"$W/plugin/bin/mutant2"
+loose max; BIN="$W/plugin/bin/mutant2" seat status max
+[[ "$(rec max)" == *'"daily_cap":9999'* ]] && ok "R10 mutant: a second takeover is seen" || bad "R10 mutant" "$(rec max)"
+rm -f "$REC"
 
 # The check that R3 can fail.
 sed 's#^_eff() {.*#_eff() { cat "$(_cfg "$1")"; return; #' "$BIN" >"$W/plugin/bin/mutant"

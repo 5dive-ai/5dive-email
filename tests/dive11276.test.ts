@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ownerRecord, withOwner, ownerAnswers, ownerState, gateFor, inboundGate, readState, type Config } from '../email/mail.ts'
+import { OWNER_DONE, ownerRecord, withOwner, ownerAnswers, ownerState, gateFor, inboundGate, readState, type Config } from '../email/mail.ts'
 
 const me = process.getuid!()
 const A = 'pat@example.com', B = 'sam@example.org'
@@ -15,6 +15,12 @@ describe('settings', () => {
   test('no record: the config stands as it is', () => {
     expect(ownerRecord(home(), 'mike', me)).toBeNull()
     expect(withOwner({ ...base, approve_new: false }, null).approve_new).toBe(false)
+  })
+  test('no record on a box that has moved to it: the strictest settings', () => {
+    const d = home()
+    writeFileSync(join(d, OWNER_DONE), '')
+    expect(ownerRecord(d, 'mike', me)).toEqual({ settings: {}, known: [] })
+    expect(withOwner({ ...base, approve_new: false }, ownerRecord(d, 'mike', me)).approve_new).toBeUndefined()
   })
   test("the record wins, and a key only the agent's file has is gone", () => {
     const d = home()

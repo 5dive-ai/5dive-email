@@ -483,7 +483,10 @@ export function parseAnswer(raw: unknown, file: string): Answer | null {
 // No answers/email there = a CLI that predates it: everything works from the
 // agent's own folder as before. bin/email writes email.json only once the CLI
 // has made answers/email, so the two never disagree about which is in force.
+// .email-taken-over (OWNER_DONE)  this box has moved to the record: an agent
+//                            without one has the strictest settings.
 export const OWNER_DIR = '/var/lib/5dive/owner'
+export const OWNER_DONE = '.email-taken-over'
 export const OWNER_KEYS = ['approve_new', 'approve_inbound', 'allowed', 'daily_cap', 'free_domains', 'check_sender', 'trusted_authserv_id', 'exchange'] as const
 
 // The CLI lets the agent in as far as here when it makes the record, so a folder
@@ -491,7 +494,7 @@ export const OWNER_KEYS = ['approve_new', 'approve_inbound', 'allowed', 'daily_c
 const reachable = (dir: string) => { try { lstatSync(dir); return true } catch { return false } }
 
 export type OwnerRecord = { settings: Partial<Config>; known: string[] }
-/** null = this agent has none yet. One that cannot be read counts as the strictest settings, never as none. */
+/** null = this box keeps none yet. One that cannot be read counts as the strictest settings, never as none. */
 export function ownerRecord(dir: string, agent: string, uid = 0): OwnerRecord | null {
   const f = join(dir, agent, 'email.json')
   let text: string
@@ -500,7 +503,8 @@ export function ownerRecord(dir: string, agent: string, uid = 0): OwnerRecord | 
     if (!st.isFile() || st.uid !== uid) return { settings: {}, known: [] }
     text = readFileSync(f, 'utf8')
   } catch (e: any) {
-    return e?.code === 'ENOENT' || !reachable(dir) ? null : { settings: {}, known: [] }
+    const none = (e?.code === 'ENOENT' && !reachable(join(dir, OWNER_DONE))) || !reachable(dir)
+    return none ? null : { settings: {}, known: [] }
   }
   let r: any = null
   try { r = JSON.parse(text) } catch {}
