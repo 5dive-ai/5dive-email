@@ -13,9 +13,10 @@
 //                       a new server's own mail often lands in spam), else
 //                       straight to the recipient's MX, DKIM-signed.
 //
-// Nothing here decides who the agent may write to: the channel's send gate
-// does that before a mail reaches :587. This server only refuses to be an
-// open relay and to let one agent send as another.
+// Who the agent may write to is the channel's send gate, before a mail reaches
+// :587. For an agent with an owner's record (DIVE-11276, mail.ts OWNER_DIR) this
+// server asks the same question of that record. It also refuses to be an open relay and to let one agent
+// send as another.
 //
 // Config: /etc/5dive/mail/server.json (root, 0600), written by
 // `sudo 5dive email server setup` and `… connect --self-hosted`:
@@ -50,7 +51,7 @@ import { authenticate } from 'mailauth'
 import { hostname as osHost, networkInterfaces } from 'node:os'
 import { SMTPServer } from 'smtp-server'
 import nodemailer from 'nodemailer'
-import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
+import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, OWNER_DIR as OWNER_HOME, ownerRecord, ownerAnswers, ownerState, withOwner, gateFor, inboundGate, senderCheck, remember, type Config, type OwnerRecord, type State, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
 
 const CONF = process.env.OAMAIL_CONFIG || '/etc/5dive/mail/server.json'
 const SPOOL = process.env.OAMAIL_SPOOL || '/var/lib/5dive/mail'
@@ -111,6 +112,44 @@ function dropInMaildir(agent: string, raw: Buffer, folder = '') {
   writeFileSync(join(tmp, name), raw, { mode: 0o600 })
   chownSync(join(tmp, name), a.uid, a.gid)
   renameSync(join(tmp, name), join(nw, name))
+}
+
+// ── DIVE-11276: the first-mail rule, from root's files ──────────────────────
+// SPOOL/known/<agent>.json: who this agent's mail was let in from, and who it was
+// let out to, since its record was made (what came before is in the record).
+const OWNER_DIR = process.env.OAMAIL_OWNER_DIR || OWNER_HOME
+const OWNER_UID = process.getuid!()
+const KNOWN_DIR = join(SPOOL, 'known')
+function knownOf(agent: string): string[] {
+  try { const l = JSON.parse(readFileSync(join(KNOWN_DIR, `${agent}.json`), 'utf8')); return Array.isArray(l) ? l.filter(x => typeof x === 'string') : [] } catch { return [] }
+}
+function addKnown(agent: string, addrs: string[]) {
+  const l = knownOf(agent)
+  if (addrs.every(a => l.includes(a))) return
+  for (const a of addrs) remember(l, a)
+  mkdirSync(KNOWN_DIR, { recursive: true, mode: 0o700 })
+  writeFileSync(join(KNOWN_DIR, `.${agent}`), JSON.stringify(l.slice(-5000)), { mode: 0o600 })
+  renameSync(join(KNOWN_DIR, `.${agent}`), join(KNOWN_DIR, `${agent}.json`))
+}
+/** The agent's settings and people by the owner's record; null = it has none, and the channel's gate is the only one. */
+function ownerView(agent: string): { cfg: Config; state: State } | null {
+  const rec: OwnerRecord | null = ownerRecord(OWNER_DIR, agent, OWNER_UID)
+  if (!rec) return null
+  const cfg = withOwner({ address: `${agent}@${conf.domain}`, mode: 'local' } as Config, rec)
+  return { cfg, state: ownerState(rec, ownerAnswers(OWNER_DIR, agent, OWNER_UID), knownOf(agent)) }
+}
+function firstMailBlock(agent: string, addr: string): string | null {
+  const v = ownerView(agent)
+  if (!v) return null
+  const g = gateFor(v.cfg, v.state, addr)
+  if (g === 'free') return null
+  return g === 'refused' ? `your owner said no to mailing ${addr}` : `your owner has not allowed mail to ${addr} yet`
+}
+function noteSender(agent: string, from: string, auth: string) {
+  const addr = normAddr(from), v = addr ? ownerView(agent) : null
+  if (!addr || !v) return
+  const check = senderCheck(headerValues(auth, 'authentication-results')[0], addr)
+  if (inboundGate(v.cfg, v.state, addr, check) === 'free') addKnown(agent, [addr])
 }
 
 function readAll(stream: NodeJS.ReadableStream, limit: number): Promise<Buffer> {
@@ -231,6 +270,7 @@ const mxOpts: ConstructorParameters<typeof SMTPServer>[0] = {
         if (virus?.infected && conf.agents[a].virus !== false) { noteFiltered(a, 'virus', from, virus.name ?? ''); where.push(`${a}:virus-dropped`); continue }
         const raw = Buffer.concat([stamp(session.remoteAddress, helo()), fh(a), Buffer.from(auth), body])
         if (spam?.spam && conf.agents[a].spam !== false) { dropInMaildir(a, raw, '.Spam'); noteFiltered(a, 'spam', from, `score ${spam.score ?? 'test'}`); where.push(`${a}:spam`); continue }
+        try { noteSender(a, from, auth) } catch (e) { log(`known senders of ${a} not updated: ${e}`) } // before the drop: the agent may answer at once
         dropInMaildir(a, raw)
         where.push(a)
       }
@@ -311,6 +351,12 @@ const sub = new SMTPServer({
   async onRcptTo(addr, s, cb) {
     // A colleague on this box always; anyone else only when the mail can arrive.
     if (localAgent(conf, normAddr(addr.address))) return cb()
+    const to = normAddr(addr.address)
+    const first = to ? firstMailBlock(s.user as unknown as string, to) : 'not an address'
+    if (first) {
+      log(`out refused\tagent=${s.user}\tto=${to ?? '-'}\towner has not allowed it`)
+      return cb(Object.assign(new Error(first), { responseCode: 550 }))
+    }
     const why = await outsideBlock().catch(() => null)
     if (!why) return cb()
     log(`out refused\tagent=${s.user}\tto=${normAddr(addr.address) ?? '-'}\t${isOurDomain(conf.domain) ? "5dive's domain" : 'DKIM record not published'}`)
@@ -334,6 +380,7 @@ const sub = new SMTPServer({
         clean = sg.raw
       }
       for (const r of local) dropInMaildir(localAgent(conf, r)!, Buffer.concat([stamp('127.0.0.1', helo()), Buffer.from(`Authentication-Results: ${helo()}; auth=pass smtp.auth=${from}\r\n`), clean]))
+      if (away.length && ownerRecord(OWNER_DIR, String(s.user), OWNER_UID)) try { addKnown(String(s.user), away) } catch (e) { log(`known addresses of ${s.user} not updated: ${e}`) }
       if (away.length) enqueue({ id: randomUUID(), from, to: away, raw: clean.toString('base64'), first: Date.now(), tries: 0, next: 0 })
       log(`out\tagent=${s.user}\tlocal=${local.length}\tqueued=${away.length}`)
       cb()

@@ -64,10 +64,17 @@ import {
   renderInbound, gateFor, inboundGate, capLeft, countSent, afterAnswer, mayReach, SHUT_LINE, knockFileArgs, knockFiled,
   parseAnswer, messageIds, isAudio, voiceLine, MAX_VOICE_NOTES, MAX_HELD_IN, type Config, type State, type Held, type HeldIn, type Inbound,
   verifySender, headerValues, parseFilterHeader, phishingSigns, readFiltered, ownerDigest, doorSlotFree, domainOf, FILTER_HEADER, isOurDomain, isBoxAppName, ourDomainText,
+  OWNER_DIR as OWNER_HOME, ownerRecord, withOwner, ownerAnswers,
   openWindows, addWindow, expectedWindow, expectedView, EXPECT_DEFAULT_MIN, EXPECT_MAX_MIN, type ExpectWindow,
 } from './mail.ts'
 
-const STATE_DIR = process.env.EMAIL_STATE_DIR || join(homedir(), '.claude', 'channels', 'email')
+// DIVE-11276: a test points these elsewhere, and only from a copy the caller owns
+// (a checkout). A copy the server installed is root's and uses the fixed places.
+const OWN_COPY = (() => { try { const me = process.getuid!(); return me !== 0 && statSync(import.meta.path).uid === me && statSync(import.meta.dir).uid === me } catch { return false } })()
+const testEnv = (k: string) => OWN_COPY ? process.env[k] || '' : ''
+const OWNER_DIR = testEnv('EMAIL_OWNER_DIR') || OWNER_HOME
+const OWNER_UID = testEnv('EMAIL_OWNER_DIR') ? process.getuid!() : 0
+const STATE_DIR = testEnv('EMAIL_STATE_DIR') || join(homedir(), '.claude', 'channels', 'email')
 const CONFIG_PATH = join(STATE_DIR, 'config.json')
 const STATE_PATH = join(STATE_DIR, 'state.json')
 const INBOX_DIR = join(STATE_DIR, 'inbox')
@@ -87,7 +94,8 @@ const DISPATCHER_OUTBOX = join(DISPATCHER_DIR, 'outbox', 'email')
 
 function loadConfig(): Config | null {
   try {
-    return parseConfig(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')))
+    const c = parseConfig(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')))
+    return c && withOwner(c, ownerRecord(OWNER_DIR, AGENT, OWNER_UID))
   } catch {
     return null
   }
@@ -489,7 +497,7 @@ const smtpWhy = (s: unknown) => String(s ?? '').replace(/^.*?\b[45]\d\d[ -](\d\.
 async function sudoRun(args: string[]): Promise<string> {
   try {
     // EMAIL_SUDO: the harness's stand-in for `sudo -n` (it must never page a real owner).
-    const pre = process.env.EMAIL_SUDO ? [process.env.EMAIL_SUDO] : ['sudo', '-n']
+    const pre = testEnv('EMAIL_SUDO') ? [testEnv('EMAIL_SUDO')] : ['sudo', '-n']
     const p = Bun.spawn([...pre, ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
     const timer = setTimeout(() => p.kill(), 30_000)
     const out = await new Response(p.stdout).text()
@@ -978,18 +986,31 @@ async function checkAnswers() {
   try {
     let names: string[] = []
     try { names = readdirSync(KNOCKS_DIR).filter(n => n.endsWith('.json')) } catch {}
-    for (const n of names) {
-      const path = join(KNOCKS_DIR, n)
-      let a = null
-      try { a = parseAnswer(JSON.parse(readFileSync(path, 'utf8')), n) } catch {}
-      try { rmSync(path) } catch {}
-      if (!a) { say(`answer ${n} unreadable: dropped`); continue }
+    const answers: { id: string; sender: string; answer: 'allow' | 'admin' | 'no'; unconfirmed?: boolean }[] = []
+    // DIVE-11276: a CLI that keeps the owner's record: answers come from there.
+    const store = ownerAnswers(OWNER_DIR, AGENT, OWNER_UID)
+    if (store) {
+      for (const n of names) try { rmSync(join(KNOCKS_DIR, n)) } catch {}
+      const seen = new Set(state.answers_seen ?? [])
+      answers.push(...store.filter(a => !a.past && !seen.has(a.id)))
+    } else {
+      for (const n of names) {
+        const path = join(KNOCKS_DIR, n)
+        let a = null
+        try { a = parseAnswer(JSON.parse(readFileSync(path, 'utf8')), n) } catch {}
+        try { rmSync(path) } catch {}
+        if (!a) { say(`answer ${n} unreadable: dropped`); continue }
+        answers.push(a)
+      }
+    }
+    for (const a of answers) {
+      if (store) { (state.answers_seen ??= []).push(a.id); saveState() }
       state.door_answered_at = new Date().toISOString()
       // An answer on a "could not be confirmed" card is about the mail it showed:
       // Allow hands over this sender's unconfirmed mail, No drops it, and the
       // address itself is never refused (its real owner may write later).
       const unconf = Object.values(state.held_in).filter(h => h.unconfirmed && h.from === a!.sender)
-      const onUnconfirmed = unconf.some(h => h.kid === Number(a!.id))
+      const onUnconfirmed = a.unconfirmed || unconf.some(h => h.kid === Number(a!.id))
       if (onUnconfirmed) for (const h of unconf) { if (a.answer === 'no') h.dropped = true; else h.released = true }
       if (a.answer === 'no' && !onUnconfirmed) remember(state.refused, a.sender)
       else if (a.answer !== 'no') { remember(state.approved, a.sender); state.refused = state.refused.filter(x => x !== a!.sender) }
@@ -1022,11 +1043,12 @@ function watchAnswers() {
     mkdirSync(KNOCKS_DIR, { recursive: true, mode: 0o700 })
     watch(KNOCKS_DIR, () => void checkAnswers())
   } catch {}
+  try { watch(join(OWNER_DIR, AGENT, 'answers', 'email'), () => void checkAnswers()) } catch {} // not there yet: the 5 s look finds it
   void checkAnswers()
 }
 
 // ── DIVE-8405: one line a day to the owner about blocked viruses ─────────────
-const FIVEDIVE = process.env.EMAIL_5DIVE || '5dive'
+const FIVEDIVE = testEnv('EMAIL_5DIVE') || '5dive'
 let telling = false
 async function tellOwnerFiltered() {
   if (telling || cfg?.mode !== 'local') return

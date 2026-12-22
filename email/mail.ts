@@ -6,7 +6,7 @@
 // and the local-only rule. server.ts does the I/O (IMAP, SMTP, the maildir).
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, lstatSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 // ── config ───────────────────────────────────────────────────────────────────
@@ -265,6 +265,8 @@ export type State = {
   filter_told_at?: string
   /** DIVE-8407: when the owner was told the Microsoft sign-in needs doing again (cleared once it works). */
   signin_told_at?: string
+  /** DIVE-11276: the owner's answers already acted on (their files are root's, so they stay). */
+  answers_seen?: string[]
 }
 
 export function emptyState(): State {
@@ -280,6 +282,7 @@ export function readState(raw: any): State {
   if (raw.held_in && typeof raw.held_in === 'object') s.held_in = raw.held_in
   if (raw.sent && typeof raw.sent.day === 'string' && Number.isInteger(raw.sent.n)) s.sent = raw.sent
   for (const k of ['door_carded_at', 'door_answered_at', 'filter_told_upto', 'filter_told_at', 'signin_told_at'] as const) if (typeof raw[k] === 'string') s[k] = raw[k]
+  if (Array.isArray(raw.answers_seen)) s.answers_seen = raw.answers_seen.filter((x: unknown) => typeof x === 'string')
   if (typeof raw.uid_validity === 'string') s.uid_validity = raw.uid_validity
   if (Number.isInteger(raw.last_uid)) s.last_uid = raw.last_uid
   return s
@@ -291,6 +294,7 @@ const MAX_KNOWN = 5000
 export function trimState(s: State) {
   if (s.seen.length > MAX_SEEN) s.seen = s.seen.slice(-MAX_SEEN)
   if (s.known.length > MAX_KNOWN) s.known = s.known.slice(-MAX_KNOWN)
+  if (s.answers_seen && s.answers_seen.length > MAX_KNOWN) s.answers_seen = s.answers_seen.slice(-MAX_KNOWN)
   const t = Object.entries(s.threads)
   if (t.length > MAX_THREADS) {
     t.sort((a, b) => a[1].at.localeCompare(b[1].at))
@@ -469,6 +473,92 @@ export function parseAnswer(raw: unknown, file: string): Answer | null {
   if (!/^\d+$/.test(id) || `${id}.json` !== file || !sender) return null
   if (a.answer !== 'allow' && a.answer !== 'admin' && a.answer !== 'no') return null
   return { id, sender, answer: a.answer }
+}
+
+// ── DIVE-11276: the owner's word, in a place the agent cannot write ──────────
+// /var/lib/5dive/owner/<agent>/ is root's; the agent may read it.
+//   answers/email/<id>.json  the owner's taps, written by the CLI
+//   email.json               the owner's settings, written by bin/email:
+//                            {settings:{…OWNER_KEYS}, known:[…]}
+// No answers/email there = a CLI that predates it: everything works from the
+// agent's own folder as before. bin/email writes email.json only once the CLI
+// has made answers/email, so the two never disagree about which is in force.
+// .email-taken-over (OWNER_DONE)  this box has moved to the record: an agent
+//                            without one has the strictest settings.
+export const OWNER_DIR = '/var/lib/5dive/owner'
+export const OWNER_DONE = '.email-taken-over'
+export const OWNER_KEYS = ['approve_new', 'approve_inbound', 'allowed', 'daily_cap', 'free_domains', 'check_sender', 'trusted_authserv_id', 'exchange'] as const
+
+// The CLI lets the agent in as far as here when it makes the record, so a folder
+// that cannot be looked at is one nobody made.
+const reachable = (dir: string) => { try { lstatSync(dir); return true } catch { return false } }
+
+export type OwnerRecord = { settings: Partial<Config>; known: string[] }
+/** null = this box keeps none yet. One that cannot be read counts as the strictest settings, never as none. */
+export function ownerRecord(dir: string, agent: string, uid = 0): OwnerRecord | null {
+  const f = join(dir, agent, 'email.json')
+  let text: string
+  try {
+    const st = lstatSync(f)
+    if (!st.isFile() || st.uid !== uid) return { settings: {}, known: [] }
+    text = readFileSync(f, 'utf8')
+  } catch (e: any) {
+    const none = (e?.code === 'ENOENT' && !reachable(join(dir, OWNER_DONE))) || !reachable(dir)
+    return none ? null : { settings: {}, known: [] }
+  }
+  let r: any = null
+  try { r = JSON.parse(text) } catch {}
+  const settings: any = {}
+  for (const k of OWNER_KEYS) if (r?.settings?.[k] !== undefined && r.settings[k] !== null) settings[k] = r.settings[k]
+  return { settings, known: Array.isArray(r?.known) ? r.known.filter((x: unknown) => typeof x === 'string') : [] }
+}
+
+/** The agent's config with the owner's settings from the owner's record, whatever its own file says about them. */
+export function withOwner(c: Config, rec: OwnerRecord | null): Config {
+  if (!rec) return c
+  const out: any = { ...c }
+  for (const k of OWNER_KEYS) delete out[k]
+  return { ...out, ...rec.settings }
+}
+
+export type OwnerAnswer = Answer & { past: boolean; unconfirmed: boolean }
+/** Every answer in the owner's record, oldest first; null = no record here (an older CLI). */
+export function ownerAnswers(dir: string, agent: string, uid = 0): OwnerAnswer[] | null {
+  const d = join(dir, agent, 'answers', 'email')
+  let names: string[]
+  try {
+    const st = lstatSync(d)
+    if (!st.isDirectory() || st.uid !== uid) return null
+    names = readdirSync(d)
+  } catch (e: any) {
+    return e?.code === 'ENOENT' || e?.code === 'ENOTDIR' || !reachable(dir) ? null : []
+  }
+  const out: OwnerAnswer[] = []
+  for (const n of names) {
+    if (!/^\d+\.json$/.test(n)) continue
+    try {
+      const f = join(d, n), st = lstatSync(f)
+      if (!st.isFile() || st.uid !== uid) continue
+      const raw = JSON.parse(readFileSync(f, 'utf8'))
+      const a = parseAnswer(raw, n)
+      if (a) out.push({ ...a, past: raw.past === true, unconfirmed: raw.kind === 'receive_unconfirmed' })
+    } catch {}
+  }
+  return out.sort((a, b) => Number(a.id) - Number(b.id))
+}
+
+/** What the box's own mail server knows about one agent, from root's files only: the same shape the channel's gates read. */
+export function ownerState(rec: OwnerRecord, answers: OwnerAnswer[] | null, known: string[]): State {
+  const s = emptyState()
+  s.known = [...rec.known, ...known]
+  for (const a of answers ?? []) {
+    // A No on a "could not be confirmed" card is about that mail, not the address.
+    if (a.answer === 'no' && a.unconfirmed) continue
+    s.approved = s.approved.filter(x => x !== a.sender)
+    s.refused = s.refused.filter(x => x !== a.sender)
+    ;(a.answer === 'no' ? s.refused : s.approved).push(a.sender)
+  }
+  return s
 }
 
 // ── voice messages (DIVE-8315, lodar 11-13: «send voice mails to your ai employee») ──

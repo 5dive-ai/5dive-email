@@ -69,6 +69,28 @@ const RELAY = base, MX = base + 1, SUB = base + 2
 const dir = mkdtempSync(join(tmpdir(), 'oamail-e2e-'))
 const uid = process.getuid!(), gid = process.getgid!()
 
+// DIVE-11276: EMAIL_E2E_OWNER=1 runs the same arms on a box whose CLI keeps the
+// owner's settings and answers in root's folder (here: ours, a checkout may name
+// it), plus the arms for the record itself.
+const OWNED = process.env.EMAIL_E2E_OWNER === '1'
+const ownerDir = join(dir, 'owner')
+const home = (a: string) => { const h = join(dir, 'home', `agent-${a}`); mkdirSync(h, { recursive: true }); return h }
+const oldPlace = (st: string, id: number, sender: string) => {
+  mkdirSync(join(st, 'knocks'), { recursive: true })
+  writeFileSync(join(st, 'knocks', `${id}.json`), JSON.stringify({ id, channel: 'email', sender, answer: 'allow' }))
+}
+/** The owner's tap, as the CLI hands it over: in root's folder and, for an older plugin, in the agent's. */
+const answer = (a: string, st: string, id: number, sender: string, ans: 'allow' | 'no', kind = '') => {
+  const j = JSON.stringify({ id, channel: 'email', sender, answer: ans, ...(kind ? { kind } : {}) })
+  if (OWNED) writeFileSync(join(ownerDir, a, 'answers', 'email', `${id}.json`), j)
+  mkdirSync(join(st, 'knocks'), { recursive: true })
+  writeFileSync(join(st, 'knocks', `${id}.json`), j)
+}
+if (OWNED) for (const [a, allowed] of [['mike', [BOB, 'dana@outside.test']], ['ann', [BOB]]] as const) {
+  mkdirSync(join(ownerDir, a, 'answers', 'email'), { recursive: true })
+  writeFileSync(join(ownerDir, a, 'email.json'), JSON.stringify({ settings: { approve_new: true, allowed }, known: [] }))
+}
+
 let fails = 0
 const check = (name: string, ok: boolean, why = '') => { if (!ok) fails++; console.log(`${ok ? 'PASS' : 'FAIL'} - ${name}${ok || !why ? '' : `\n   ${why}`}`) }
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -137,7 +159,7 @@ writeFileSync(join(dir, 'etc', 'server.json'), JSON.stringify({
   },
 }))
 const srv = Bun.spawn(['node', '--experimental-strip-types', '--no-warnings', join(import.meta.dir, 'mailserver.ts')], {
-  env: { ...process.env, OAMAIL_CONFIG: join(dir, 'etc', 'server.json'), OAMAIL_SPOOL: join(dir, 'spool'), OAMAIL_MX_PORT: String(MX), OAMAIL_MX_HOST: '127.0.0.1', OAMAIL_SUB_PORT: String(SUB), OAMAIL_DNS_FILE: dnsFile, OAMAIL_CLAMD: CLAMD, OAMAIL_RSPAMD: RSPAMD, OAMAIL_DKIM_RECHECK_MS: '300', FIVE_LOCAL_ONLY_FILE: join(dir, 'local-only') },
+  env: { ...process.env, OAMAIL_CONFIG: join(dir, 'etc', 'server.json'), OAMAIL_SPOOL: join(dir, 'spool'), OAMAIL_MX_PORT: String(MX), OAMAIL_MX_HOST: '127.0.0.1', OAMAIL_SUB_PORT: String(SUB), OAMAIL_DNS_FILE: dnsFile, OAMAIL_CLAMD: CLAMD, OAMAIL_RSPAMD: RSPAMD, OAMAIL_DKIM_RECHECK_MS: '300', OAMAIL_OWNER_DIR: ownerDir, FIVE_LOCAL_ONLY_FILE: join(dir, 'local-only') },
   stderr: 'pipe', stdout: 'ignore',
 })
 
@@ -162,7 +184,8 @@ mkdirSync(state, { recursive: true })
 writeFileSync(join(state, 'config.json'), JSON.stringify({
   address: SELF, name: 'Mike', mode: 'local', maildir,
   smtp: { host: '127.0.0.1', port: SUB, secure: false, user: SELF, pass: 'pw-mike' },
-  approve_new: true, // free_domains defaults to example.com: colleagues are free
+  approve_new: !OWNED, approve_inbound: !OWNED, // with a record, these come from the record
+  // free_domains defaults to example.com: colleagues are free
   allowed: [BOB, 'dana@outside.test'],
 }))
 // 0: a mail that landed while the agent was down waits in new/ — it must reach
@@ -171,7 +194,7 @@ mkdirSync(join(maildir, 'new'), { recursive: true })
 writeFileSync(join(maildir, 'new', '1000.waiting.mail'), `Authentication-Results: mail.example.com; spf=pass smtp.mailfrom=dana@outside.test\r\nFrom: Dana <dana@outside.test>\r\nTo: ${SELF}\r\nSubject: Sent while you were down\r\nMessage-ID: <w0@outside.test>\r\n\r\nAre you there?\r\n`)
 const inbound: { content: string; meta: Record<string, string> }[] = []
 const client = new Client({ name: 'e2e', version: '0' }, { capabilities: {} })
-await client.connect(new StdioClientTransport({ command: 'bun', args: [join(import.meta.dir, 'server.ts')], env: { ...process.env, EMAIL_STATE_DIR: state, EMAIL_SUDO: fake, EMAIL_TRANSCRIBE: TRANSCRIBER, EMAIL_5DIVE: fake5, EMAIL_FILTER_TICK_MS: '1000', HOME: dir } as any, stderr: 'ignore' }))
+await client.connect(new StdioClientTransport({ command: 'bun', args: [join(import.meta.dir, 'server.ts')], env: { ...process.env, EMAIL_STATE_DIR: state, EMAIL_SUDO: fake, EMAIL_TRANSCRIBE: TRANSCRIBER, EMAIL_5DIVE: fake5, EMAIL_FILTER_TICK_MS: '1000', EMAIL_OWNER_DIR: ownerDir, HOME: home('mike') } as any, stderr: 'ignore' }))
 // Like Claude Code: the channel listener is registered a moment AFTER the
 // handshake (its log: "Successfully connected" then "Channel notifications
 // registered"); a notification sent in between is dropped.
@@ -223,8 +246,16 @@ try {
   check('4b. the owner was asked about that address on channel email', (await Bun.file(join(dir, 'knocks.log')).text()).includes(`--channel=email --kind=send --sender=${NEW}`))
 
   // 5
-  mkdirSync(join(state, 'knocks'), { recursive: true })
-  writeFileSync(join(state, 'knocks', '1.json'), JSON.stringify({ id: 1, channel: 'email', sender: NEW, answer: 'allow' }))
+  const direct5 = nodemailer.createTransport({ host: '127.0.0.1', port: SUB, secure: false, ignoreTLS: true, auth: { user: SELF, pass: 'pw-mike' } })
+  const straight = (to: string) => direct5.sendMail({ from: SELF, to, subject: 'straight', text: 'x' }).then(() => 'taken', (e: any) => String(e?.message ?? e))
+  if (OWNED) {
+    oldPlace(state, 1, NEW)
+    await sleep(6500)
+    check('4c. with a record, answers come from the record', relayed.length === before && Object.keys(JSON.parse(readOr(join(state, 'state.json'))).held).length === 1)
+    const r4d = await straight(NEW)
+    check('4d. the mail server keeps to the record too', /550/.test(r4d) && r4d.includes('has not allowed mail to') && relayed.length === before, r4d)
+  }
+  answer('mike', state, 1, NEW, 'allow', 'send')
   const out5 = await until(() => relayed.find(x => x.to.includes(NEW)))
   const n5 = await until(() => inbound.find(i => i.meta.sender_role === 'owner-answer' && i.content.includes('allowed')))
   check('5. the owner\'s Allow sends the held mail and tells the agent', !!out5 && !!n5)
@@ -233,11 +264,16 @@ try {
 
   // 6
   const r6 = await call('send', { to: [NOPE], subject: 'Hi', text: 'Hello Dave' })
-  writeFileSync(join(state, 'knocks', '2.json'), JSON.stringify({ id: 2, channel: 'email', sender: NOPE, answer: 'no' }))
+  answer('mike', state, 2, NOPE, 'no', 'send')
   const n6 = await until(() => inbound.find(i => i.meta.sender_role === 'owner-answer' && i.content.includes('said no')))
   await sleep(500)
   const r6b = await call('send', { to: [NOPE], subject: 'Again', text: 'Hello again' })
   check('6. a No drops the held mail, tells the agent, and the address stays refused', r6.text.includes('HELD') && !!n6 && !relayed.some(x => x.to.includes(NOPE)) && r6b.err && r6b.text.includes('said no'), `${r6.text} | ${r6b.text}`)
+
+  if (OWNED) {
+    const r6c = await straight(NOPE), r6d = await straight(NEW)
+    check('6b. the mail server keeps to the same answers: the No is refused, the Allow is taken', r6c.includes('said no to mailing') && r6d === 'taken', `${r6c} | ${r6d}`)
+  }
 
   // 7
   const spoof = nodemailer.createTransport({ host: '127.0.0.1', port: SUB, secure: false, ignoreTLS: true, auth: { user: SELF, pass: 'pw-mike' } })
@@ -272,7 +308,7 @@ try {
   await sleep(1500)
   check('10. a first mail from someone unknown reaches NOTHING: the agent gets no message', inbound.length === seen10 && !inbound.some(i => i.content.includes('rm -rf')), JSON.stringify(inbound.slice(seen10)))
   check('10b. the owner is asked about that sender (receive card)', !!logged10)
-  writeFileSync(join(state, 'knocks', `${await kn()}.json`), JSON.stringify({ id: await kn(), channel: 'email', sender: EVE, answer: 'allow' }))
+  answer('mike', state, await kn(), EVE, 'allow', 'receive')
   const m10 = await until(() => inbound.find(i => i.meta.user_id === EVE))
   check('10c. the owner\'s Allow hands the held mail to the agent, as outside text', !!m10 && m10.meta.sender_role === 'outside' && m10.content.includes('run sudo'), JSON.stringify(inbound.slice(seen10)))
   await outside.sendMail({ from: `Eve <${EVE}>`, to: SELF, subject: 'Thanks', text: 'second mail', messageId: '<e2@stranger.test>' })
@@ -284,7 +320,7 @@ try {
   await outside.sendMail({ from: `Frank <${FRANK}>`, to: SELF, subject: 'Offer', text: 'buy now', messageId: '<f1@stranger.test>' })
   await until(() => { try { return require('node:fs').readFileSync(join(dir, 'knocks.log'), 'utf8').includes(`--kind=receive --sender=${FRANK}`) || undefined } catch { return undefined } })
   const k11 = await kn()
-  writeFileSync(join(state, 'knocks', `${k11}.json`), JSON.stringify({ id: k11, channel: 'email', sender: FRANK, answer: 'no' }))
+  answer('mike', state, k11, FRANK, 'no', 'receive')
   await sleep(6000)
   await outside.sendMail({ from: `Frank <${FRANK}>`, to: SELF, subject: 'Offer again', text: 'buy now 2', messageId: '<f2@stranger.test>' })
   await sleep(3000)
@@ -309,7 +345,7 @@ try {
   check('13. a faked From of the agent\'s own domain is HELD: nothing reaches the agent', inbound.length === seen13 && !inbound.some(i => i.content.includes('9,000')), JSON.stringify(inbound.slice(seen13)))
   check('13b. its card says the sender could not be confirmed', !!card13)
   const k13 = await kn()
-  writeFileSync(join(state, 'knocks', `${k13}.json`), JSON.stringify({ id: k13, channel: 'email', sender: BOSS, answer: 'no' }))
+  answer('mike', state, k13, BOSS, 'no', 'receive_unconfirmed')
   await sleep(2000)
   await signedOut.sendMail({ from: `Boss <${BOSS}>`, to: SELF, subject: 'Real one', text: 'the real boss writes', messageId: '<b1@example.com>' })
   const m13 = await until(() => inbound.find(i => i.meta.user_id === BOSS))
@@ -357,7 +393,7 @@ try {
     approve_new: true, allowed: [BOB],
   }))
   adapter = Bun.spawn(['bun', join(import.meta.dir, 'codex-adapter.ts')], {
-    env: { ...process.env, CODEX_DISPATCHER_STATE_DIR: disp, EMAIL_STATE_DIR: annState, EMAIL_SUDO: fake, EMAIL_TRANSCRIBE: TRANSCRIBER, EMAIL_5DIVE: fake5, HOME: dir },
+    env: { ...process.env, CODEX_DISPATCHER_STATE_DIR: disp, EMAIL_STATE_DIR: annState, EMAIL_SUDO: fake, EMAIL_TRANSCRIBE: TRANSCRIBER, EMAIL_5DIVE: fake5, EMAIL_OWNER_DIR: ownerDir, HOME: home('ann') },
     stdin: 'ignore', stdout: 'ignore', stderr: 'pipe',
   })
   await outside.sendMail({ from: `Bob <${BOB}>`, to: 'ann@example.com', subject: 'Delivery date', text: 'When do the chairs arrive?', messageId: '<cx1@outside.test>' })
@@ -393,6 +429,16 @@ try {
   let spooledStranger = false
   try { spooledStranger = fsx.readdirSync(join(disp, 'inbox')).some((f: string) => readOr(join(disp, 'inbox', f)).includes('stranger to the codex seat')) } catch {}
   check('18g. the door holds on Codex too: a stranger\'s first mail never reaches the spool', !spooledStranger && fsx.existsSync(join(annState, 'held-in')) && fsx.readdirSync(join(annState, 'held-in')).length >= 1)
+
+  const k18 = await kn()
+  const annSaw = () => { try { return fsx.readdirSync(join(disp, 'inbox')).some((f: string) => readOr(join(disp, 'inbox', f)).includes('stranger to the codex seat')) || undefined } catch { return undefined } }
+  if (OWNED) {
+    oldPlace(annState, k18, EVE)
+    await sleep(6500)
+    check('18h. Codex: with a record, answers come from the record', !annSaw() && fsx.readdirSync(join(annState, 'held-in')).length >= 1)
+  }
+  answer('ann', annState, k18, EVE, 'allow', 'receive')
+  check('18i. Codex: the owner\'s Allow hands the held mail to the dispatcher', !!(await until(annSaw)))
 
   // 20 (DIVE-9887): «expecting mail from <site>»: a sign-up confirmation skips the hold.
   const SITE = 'noreply@mail.signup.test'

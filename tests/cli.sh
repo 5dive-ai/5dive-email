@@ -18,6 +18,7 @@ PASS=0 FAIL=0
 ok()  { PASS=$((PASS + 1)); echo "  ok   $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "  FAIL $1"; [[ -n "${2:-}" ]] && sed 's/^/       /' <<<"$2"; }
 ME="${SUDO_USER:-root}"
+unset SUDO_UID SUDO_GID SUDO_USER   # the arms run as the owner (root, nobody called); O* arms name a caller
 A=max@example.com
 AU=$(tr a-z A-Z <<<"$A")
 
@@ -37,7 +38,7 @@ chmod +x "$W/5dive"
 echo telegram >"$W/channels"
 export STUB_LOG="$W/log" STUB_CHANNELS="$W/channels"
 export EMAIL_5DIVE_BIN="$W/5dive" EMAIL_CONNECTORS_DIR="$W/conn" AGENT_HOME_ROOT="$W/home" EMAIL_AGENT_USER="$ME"
-export EMAIL_MAIL_ETC="$W/etc" EMAIL_MAIL_SPOOL="$W/spool" FIVE_LOCAL_ONLY_FILE="$W/local-only"
+export EMAIL_MAIL_ETC="$W/etc" EMAIL_MAIL_SPOOL="$W/spool" FIVE_LOCAL_ONLY_FILE="$W/local-only" EMAIL_OWNER_DIR="$W/owner"
 # The send check (DIVE-8347) never reaches the internet here: by default it
 # meets a closed local port. Arms that need it open point it at tests/greeter.py.
 # An install that gets past the check stops at once: MAIL_OPT sits under a file.
@@ -91,7 +92,7 @@ echo "agent types (DIVE-8464)"
 STUB_TYPE=codex run connect max --address=$A --provider=google
 [[ $RC == 0 && "$OUT" == *"now reads and answers $A"* && -s "$CFG" ]] && ok "H1 a Codex agent connects like a Claude one" || bad "H1 codex" "$RC $OUT"
 STUB_TYPE=grok run connect max --address=$A --provider=google
-[[ $RC == 3 && "$OUT" == *"Claude Code and Codex agents"* && -z "$(grep -v '^agent info' "$W/log")" ]] && ok "H2 any other agent type is refused before anything is asked of core" || bad "H2 grok" "$RC $OUT"
+[[ $RC == 3 && "$OUT" == *"Claude Code and Codex agents"* && -z "$(grep -vE '^(agent info|people knock store --channel=email$)' "$W/log")" ]] && ok "H2 any other agent type is refused before anything is asked of core" || bad "H2 grok" "$RC $OUT"
 
 echo "the owner's switches"
 run gate max off
@@ -293,6 +294,53 @@ EMAIL_SEND_PROBE_HOSTS=$SHUT run server check
 EMAIL_SEND_PROBE_HOSTS=$SHUT run server setup --domain=example.com
 [[ "$OUT" != *"blocks sending"* && "$OUT" == *"Installing OpenAgent Mail"* ]] && ok "P8b local-only: setup does not probe the internet" || bad "P8b offline setup" "$RC $OUT"
 rm -f "$FIVE_LOCAL_ONLY_FILE"
+
+echo "owner-only settings (DIVE-11276)"
+# A copy that reads its account list and cgroup from files here.
+printf 'root:x:0:0::/root:/bin/bash\nclaude:x:7000:7000::/home/claude:/bin/bash\nagent-max:x:7001:7001::/home/agent-max:/bin/bash\npat:x:7002:7002::/home/pat:/bin/bash\n' >"$W/passwd"
+mkdir -p "$W/oo"; cp -r "$ROOT/email" "$W/oo/"; OB="$W/oo/email/bin/email"
+sed -i "s#^CGROUP_FILE=/proc/self/cgroup PASSWD_FILE=/etc/passwd #CGROUP_FILE=$W/cgroup PASSWD_FILE=$W/passwd #" "$OB"
+grep -q "^CGROUP_FILE=$W/cgroup" "$OB" || bad "OO0 the harness copy did not take its files"
+cg() { printf '0::%s\n' "$1" >"$W/cgroup"; }
+as() { local u="$1"; shift; : >"$STUB_LOG"; OUT=$(SUDO_UID="$u" bash "$OB" "$@" 2>&1); RC=$?; }
+cp "$CFG" "$W/oo/cfg.before"; cp "$W/conn/email-max.env" "$W/oo/env.before"
+SEAT_CG='/system.slice/system-5dive\x2dagent.slice/5dive-agent@max.service'
+cg "$SEAT_CG"
+run connect max --address=$A --provider=google
+run gate max on; run gate max inbound on; run gate max sender on; run cap max 7
+B4=$(cat "$CFG"); BAD=""
+for v in "gate max off" "gate max send off" "gate max inbound off" "gate max sender off" "allow max @example.org" "allow max $B" "cap max 8" "cap max 0009" "disconnect max" \
+         "connect max --address=$A --provider=google --trusted-authserv-id=mx.example.org" "connect max --address=$A --provider=google --exchange"; do
+  for u in 7001 7000; do
+    # shellcheck disable=SC2086
+    as $u $v
+    [[ $RC == 10 && "$OUT" == *"only the owner can"*"5dive app"* && "$(cat "$CFG")" == "$B4" && -z "$(grep -vE '^(agent info|people knock store --channel=email$)' "$W/log")" ]] || BAD+="$u $v -> $RC $OUT"$'\n'
+  done
+done
+[[ -z "$BAD" ]] && ok "OO1 the owner's settings are the owner's: refused, the file unchanged, nothing restarted" || bad "OO1 seat refused" "$BAD"
+OUT=$(SUDO_UID=7001 EMAIL_SEAT=owner CGROUP_FILE="$W/none" PASSWD_FILE=/dev/null bash "$OB" gate max off 2>&1); RC=$?
+[[ $RC == 10 && "$(cat "$CFG")" == "$B4" ]] && ok "OO2 the same with a changed environment" || bad "OO2 env" "$RC $OUT"
+as 7001 gate max inbound on; R1=$RC; as 7001 allow max @example.org --remove; R2=$RC; as 7001 cap max 5; R3=$RC
+[[ "$R1 $R2 $R3 $(jq -r .daily_cap "$CFG")" == "0 0 0 5" ]] && ok "OO3 tightening stays open to an agent (gate on, allow --remove, a lower limit)" || bad "OO3 tighten" "$R1 $R2 $R3 $(cat "$CFG")"
+as 7001 connect max --provider=google
+[[ $RC == 0 && "$(jq -c '[.daily_cap,.approve_new,.approve_inbound,.check_sender]' "$CFG")" == '[5,true,true,true]' ]] && ok "OO4 an agent's connect still works and keeps the owner's settings" || bad "OO4 seat connect" "$RC $OUT $(cat "$CFG")"
+for c in /system.slice/shelld.service /user.slice/user-7000.slice/session-3.scope '/system.slice/system-5dive\x2dlocal\x2dpanel.slice/5dive-local-panel@1.service'; do
+  cg "$c"; as 7000 gate max off; R1="$RC $(jq -r .approve_new "$CFG")"; as 7000 cap max 60; R2="$RC $(jq -r .daily_cap "$CFG")"; as 7000 allow max @example.org; R3="$RC $(jq -c '.allowed | index("@example.org") != null' "$CFG")"
+  [[ "$R1|$R2|$R3" == '0 false|0 60|0 true' ]] && ok "OO5 the owner through $c: all three still work" || bad "OO5 $c" "$R1|$R2|$R3 $OUT"
+  run gate max on; run cap max 5; run allow max @example.org --remove
+done
+cg "/user.slice/user-7000.slice/user@7000.service/app.slice/session-x.scope"; as 7000 gate max off
+[[ $RC == 10 ]] && ok "OO6 only a real login session is the owner's" || bad "OO6 forged scope" "$RC $OUT"
+cg "$SEAT_CG"; as 7002 gate max off
+[[ $RC == 0 ]] && ok "OO7 a person's own account with sudo is the owner's side" || bad "OO7 person" "$RC $OUT"
+run gate max on; run cap max 50; as 7001 disconnect max
+[[ $RC == 0 && ! -e "$CFG" ]] && ok "OO8 an agent may disconnect an address on the usual limit" || bad "OO8 disconnect" "$RC $OUT"
+cp "$W/oo/env.before" "$W/conn/email-max.env"
+run connect max --address=$A --provider=google
+sed 's/^  local seat; seat=\$(_caller_seat)$/  local seat=""/' "$OB" >"$OB.m"
+OUT=$(SUDO_UID=7001 bash "$OB.m" gate max off 2>&1); RC=$?
+[[ $RC == 0 && "$(jq -r .approve_new "$CFG")" == false ]] && ok "OO9 mutant: without the check OO1 goes red" || bad "OO9 mutant" "$RC $OUT"
+install -o "$ME" -m 600 "$W/oo/cfg.before" "$CFG"   # the arms below go on from where they were
 
 echo "local-only"
 : >"$FIVE_LOCAL_ONLY_FILE"

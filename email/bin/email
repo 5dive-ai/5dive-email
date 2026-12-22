@@ -92,6 +92,7 @@ LOCAL_ONLY_ALLOW_FILE="${FIVE_LOCAL_ONLY_ALLOW_FILE:-$(dirname "$LOCAL_ONLY_FILE
 HOME_ROOT="${AGENT_HOME_ROOT:-/home}"
 MAIL_ETC="${EMAIL_MAIL_ETC:-/etc/5dive/mail}"
 MAIL_SPOOL="${EMAIL_MAIL_SPOOL:-/var/lib/5dive/mail}"
+OWNER_DIR="${EMAIL_OWNER_DIR:-/var/lib/5dive/owner}"   # mail.ts OWNER_DIR (sudo passes no override on)
 # DIVE-9864: what a 5dive box knows about itself (its 5dive.app name, the API, its token).
 APP_NAME_FILE="${EMAIL_APP_NAME_FILE:-/etc/5dive/app-name}"
 API_BASE_FILE="${EMAIL_API_BASE_FILE:-/etc/5dive/api-base}"
@@ -194,6 +195,31 @@ _box_api_key() {
   _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN
 }
 
+# DIVE-11276: owner-only settings. The same rule as the CLI's _people_caller_seat:
+# an agent-* caller is that agent; `claude` is the main agent unless the call came
+# from the app (shelld), a login session or the office panel, which run as claude
+# too and are told apart by their cgroup; anyone else is the owner's side.
+CGROUP_FILE=/proc/self/cgroup PASSWD_FILE=/etc/passwd   # no env override, on purpose
+_owner_surface() {
+  local cg; cg=$(awk '/^[0-9]+:name=systemd:/ { v1 = $0 } /^0::/ { v2 = $0 } END { l = v1 ? v1 : v2; sub(/^[^:]*:[^:]*:/, "", l); print l }' "$CGROUP_FILE" 2>/dev/null) || return 1
+  [[ "$cg" == /system.slice/shelld.service ]] && return 0
+  [[ "$cg" =~ ^/user\.slice/user-[0-9]+\.slice/session-[^/]+\.scope$ ]] && return 0
+  [[ "$cg" =~ ^/system\.slice/system-5dive\\x2dlocal\\x2dpanel\.slice/5dive-local-panel@[^/]+\.service$ ]]
+}
+_caller_seat() {  # the agent behind this sudo, empty when it is the owner
+  local uid="${SUDO_UID:-}" who
+  [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]] || return 0
+  who=$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' "$PASSWD_FILE" 2>/dev/null)
+  case "$who" in
+    agent-*) printf '%s' "${who#agent-}" ;;
+    claude) _owner_surface || printf claude ;;
+  esac
+}
+_owner_only() {  # <agent whose setting it is> <what would change>
+  local seat; seat=$(_caller_seat)
+  [[ -z "$seat" ]] || fail "$E_PERMISSION" "only the owner can $2, not an agent ($seat). Nothing changed. Ask your owner to do it in the 5dive app: $1 > Email."
+}
+
 _offline() { [[ -e "$LOCAL_ONLY_FILE" ]] && ! grep -qxF email "$LOCAL_ONLY_ALLOW_FILE" 2>/dev/null; }
 
 # DIVE-10628: make ~/.claude/channels/email ONE DIR AT A TIME, each the seat's.
@@ -217,6 +243,77 @@ _seat_dirs() {  # <agent> <user>: ~/.claude/channels/email, each dir the seat's
   done
 }
 
+# DIVE-11276: the owner's settings live in OWNER_DIR/<agent>/email.json, root's,
+# readable by that agent. config.json keeps a copy for an older plugin; once the
+# record exists nothing reads these keys from config.json (mail.ts withOwner).
+# All of it only when the CLI keeps the owner's answers there too (`people knock
+# store`; an older CLI refuses the word, and config.json stays in force).
+# The agents' own files are taken over ONCE PER BOX, at the update, for agents
+# root itself knows to be connected; OWNER_DONE says it happened. From then on an
+# agent with no record has the default settings, whatever its own files say.
+OWNER_KEYS='["approve_new","approve_inbound","allowed","daily_cap","free_domains","check_sender","trusted_authserv_id","exchange"]'
+OWNER_DONE="$OWNER_DIR/.email-taken-over"   # mail.ts OWNER_DONE
+OWNER_ON=0   # 1 = this box keeps the owner's record (_owner_migrate)
+_owner_file() { printf '%s/%s/email.json' "$OWNER_DIR" "$1"; }
+_eff() {  # <agent>: its config with the owner's settings from the record
+  local cfg f; cfg=$(_cfg "$1"); f=$(_owner_file "$1")
+  if [[ -e "$f" ]]; then
+    { [[ -r "$cfg" ]] && cat "$cfg" || echo '{}'; } | jq --argjson k "$OWNER_KEYS" --slurpfile o "$f" \
+      'with_entries(select(.key as $x | $k | index([$x]) | not)) + (($o[0].settings // {}) | with_entries(select(.value != null)))'
+  elif [[ ! -r "$cfg" ]]; then echo '{}'
+  elif (( OWNER_ON )); then jq --argjson k "$OWNER_KEYS" 'with_entries(select(.key as $x | $k | index([$x]) | not))' "$cfg"
+  else cat "$cfg"; fi
+}
+_owner_write() {  # <agent> <config json> <known json>
+  local f tmp; f=$(_owner_file "$1")
+  tmp=$(mktemp "${f%/*}/.email.XXXXXX") || return 1
+  # Two documents on stdin, not arguments: a long list of known addresses would not fit in one.
+  printf '%s\n%s\n' "$2" "$3" | jq -n --argjson k "$OWNER_KEYS" 'input as $c | input as $kn
+    | {settings: ($c | with_entries(select((.key as $x | $k | index([$x])) and .value != null))), known: $kn}' >"$tmp" \
+    && chmod 644 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+_owner_put() {  # <agent> <config json>: the settings the owner's side just wrote
+  local f; f=$(_owner_file "$1"); [[ -e "$f" ]] || return 0
+  _owner_write "$1" "$2" "$(jq -c '.known // []' "$f" 2>/dev/null || echo '[]')" || fail "$E_VALIDATION" "could not write $f"
+}
+_owner_make() {  # <agent> <config json> <known json>: its first record
+  [[ -d "$OWNER_DIR/$1/answers/email" ]] || "$FIVEDIVE_BIN" people knock store "$1" --channel=email >/dev/null 2>&1 || return 1
+  [[ -d "$OWNER_DIR/$1/answers/email" ]] && _owner_write "$1" "$2" "$3"
+}
+# Is this agent on email, by what root wrote down? Never by the agent's own files.
+# A Microsoft sign-in leaves no secret with root, so the CLI's channel list counts too.
+_owner_proof() {  # <agent>: 0 yes, 1 no, 2 could not ask
+  local info rc=0
+  [[ -s "$(_connector "$1")" ]] && return 0
+  jq -e --arg a "$1" '.agents[$a]' "$MAIL_ETC/server.json" >/dev/null 2>&1 && return 0
+  info=$("$FIVEDIVE_BIN" agent info "$1" --json 2>/dev/null) || rc=$?
+  (( rc == E_NOT_FOUND )) && return 1
+  (( rc == 0 )) && info=$(jq -er '.data // . | .channels // "none"' <<<"$info" 2>/dev/null) || return 2
+  [[ ",$info," == *",email,"* ]]
+}
+_owner_migrate() {  # sets OWNER_ON; the one takeover of the agents' own files
+  [[ -e "$OWNER_DONE" ]] && { OWNER_ON=1; return 0; }
+  [[ $EUID -eq 0 ]] || return 0
+  # Named no agent, a CLI with the store answers with its usage line, an older one with "unknown".
+  local c d ag kn rc missed=0
+  c=$("$FIVEDIVE_BIN" people knock store --channel=email 2>&1) || true
+  [[ "$c" == *"5dive people knock store <agent>"* ]] || return 0
+  OWNER_ON=1
+  for c in "$HOME_ROOT"/agent-*/.claude/channels/email/config.json; do
+    [[ -f "$c" && ! -L "$c" ]] || continue
+    ag=${c#"$HOME_ROOT"/agent-}; ag=${ag%%/*}
+    _name_ok "$ag" && [[ ! -e "$(_owner_file "$ag")" ]] && jq -e 'type == "object" and .address' "$c" >/dev/null 2>&1 || continue
+    rc=0; _owner_proof "$ag" || rc=$?
+    (( rc == 1 )) && continue
+    # Who it already mails with: everyone it knows today, so no running thread stops.
+    d="${c%/*}/state.json"; kn='[]'
+    [[ -f "$d" && ! -L "$d" ]] && { kn=$(jq -c '[(.known // [])[], (.approved // [])[] | strings] | unique | .[-5000:]' "$d" 2>/dev/null) || kn='[]'; }
+    (( rc == 0 )) && _owner_make "$ag" "$(jq -c . "$c")" "${kn:-[]}" || { missed=1; warn "could not make the owner's record for $ag; trying again at the next email command"; }
+  done
+  (( missed )) && return 0
+  { [[ -d "$OWNER_DIR" ]] || install -d -m 711 "$OWNER_DIR"; } && (umask 022; : >"$OWNER_DONE") || warn "could not write $OWNER_DONE"
+}
+
 _install_cfg() {  # <agent> <json>
   local agent="$1" user dir tmp
   user=$(_agent_user "$agent"); dir=$(_state_dir "$agent")
@@ -226,6 +323,14 @@ _install_cfg() {  # <agent> <json>
   rm -f "$tmp"
 }
 
+# A connect: the settings in this json were kept from the record or named by the
+# owner. The record comes first: no agent is on email here without one.
+_install_owned() {
+  if (( OWNER_ON )) && [[ ! -e "$(_owner_file "$1")" ]]; then
+    _owner_make "$1" "$2" '[]' || fail "$E_VALIDATION" "could not make the owner's record for $1, so its email is not connected. Try again."
+  fi
+  _install_cfg "$1" "$2"; _owner_put "$1" "$2"
+}
 _channel_on() {  # <agent> <info json>
   local agent="$1" chans next
   # Core turns the channel on from the manifest, and adds it to the box's
@@ -349,6 +454,12 @@ email_connect() {
   done
   [[ -n "$agent" ]] || fail "$E_USAGE" "usage: 5dive email connect <agent> --address=<a> [--provider=google|other] | --self-hosted"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email connect $agent …"
+  # An agent may run connect for its owner (the settings are carried over), but whose
+  # sender check is believed is the owner's word.
+  if [[ -n "$asid" && "$asid" != "$(jq -r '.trusted_authserv_id // empty' <<<"$(_eff "$agent")" 2>/dev/null || true)" ]] \
+     || [[ -n "$exch" && "$(jq -r '.exchange' <<<"$(_eff "$agent")" 2>/dev/null || true)" != true ]]; then
+    _owner_only "$agent" "say which mail server's sender check is believed"
+  fi
   local info; info=$(_agent_check "$agent")
   [[ -n "$name" ]] || name="${agent^}"
   name=$(printf '%s' "$name" | tr -d '\000-\037"' | cut -c1-64)
@@ -407,10 +518,10 @@ email_connect() {
   fi
 
   step "Writing $agent's email settings ($address)"
-  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' "$(_cfg "$agent")" 2>/dev/null || echo '{}')
+  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
   [[ -n "$asid" ]] && keep=$(jq -c --arg v "$asid" '.trusted_authserv_id = $v' <<<"$keep")
   [[ -n "$exch" ]] && keep=$(jq -c '.exchange = true' <<<"$keep")
-  _install_cfg "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg ih "$ih" --argjson ip "$ip" --argjson is "$is" \
+  _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg ih "$ih" --argjson ip "$ip" --argjson is "$is" \
       --arg sh "$sh" --argjson sp "$sp" --argjson ss "$ss" --arg u "$login" --arg pw "$secret" --argjson keep "$keep" '
     {address:$a, name:$n, mode:"imap",
      imap:{host:$ih, port:$ip, secure:$is, user:$u, pass:$pw},
@@ -430,7 +541,7 @@ EOF
   # DIVE-8405: a mail server we do not know may stamp no sender check at all,
   # and then the topmost one is whatever the sender wrote. Say what follows.
   if [[ ! "${ih,,}" =~ ^(imap\.gmail\.com|outlook\.office365\.com|([a-z0-9-]+\.)*outlook\.com|([a-z0-9-]+\.)*office365\.com)$ ]] \
-     && [[ "$(jq -r '.check_sender' "$(_cfg "$agent")")" != false ]] && [[ -z "$(jq -r '.trusted_authserv_id // empty' "$(_cfg "$agent")")" ]]; then
+     && [[ "$(jq -r '.check_sender' <<<"$(_eff "$agent")")" != false ]] && [[ -z "$(jq -r '.trusted_authserv_id // empty' <<<"$(_eff "$agent")")" ]]; then
     cat <<EOF
   This mail server is not known to confirm senders, so every mail waits for your tap.
   Name its sender check (connect again with --trusted-authserv-id=<the name on its Authentication-Results>),
@@ -672,9 +783,9 @@ _connect_microsoft() {  # <agent> <name> <info> <address> <login> <tenant> <clie
   fi
 
   step "Writing $agent's email settings ($address, Microsoft sign-in)"
-  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, files} | with_entries(select(.value != null))' "$cfg" 2>/dev/null || echo '{}')
+  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, files} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
   [[ -n "$files_mode" ]] && keep=$(jq -c --arg f "$files_mode" '.files = $f' <<<"$keep")
-  _install_cfg "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg ih "$ih" --argjson ip "$ip" --argjson is "$is" \
+  _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg ih "$ih" --argjson ip "$ip" --argjson is "$is" \
       --arg sh "$sh" --argjson sp "$sp" --argjson ss "$ss" --arg u "$login" --arg t "$tenant" --arg c "$client" \
       --argjson keep "$keep" --argjson got "$out" '
     {address:$a, name:$n, mode:"imap",
@@ -735,10 +846,10 @@ _connect_self() {  # <agent> <name> <info>
   jq --arg a "$agent" --arg m "$box" --argjson u "$uid" --argjson g "$gid" --arg h "$hash" \
     '.agents[$a] = {maildir:$m, uid:$u, gid:$g, pass_sha256:$h}' "$conf" >"$tmp" && install -m 600 "$tmp" "$conf"
   rm -f "$tmp"
-  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' "$(_cfg "$agent")" 2>/dev/null || echo '{}')
+  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
   # DIVE-9864: on 5dive.app the agent's own count starts at 5dive's cap (20), never above it.
   jq -e '.signer' "$conf" >/dev/null 2>&1 && keep=$(jq -c '.daily_cap = ([(.daily_cap // 20), 20] | min) | .approve_new = true | .signed_by_5dive = true' <<<"$keep")
-  _install_cfg "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg m "$box" --arg pw "$pass" --argjson keep "$keep" '
+  _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg m "$box" --arg pw "$pass" --argjson keep "$keep" '
     {address:$a, name:$n, mode:"local", maildir:$m,
      smtp:{host:"127.0.0.1", port:587, secure:false, user:$a, pass:$pw}} + $keep')"
   unset pass
@@ -763,22 +874,23 @@ email_status() {
   dir=$(_state_dir "$agent"); cfg="$dir/config.json"
   if [[ -r "$cfg" ]] && jq -e '.address and .mode and .smtp' "$cfg" >/dev/null 2>&1; then
     connected=true
+    local eff; eff=$(_eff "$agent")
     address=$(jq -r .address "$cfg"); mode=$(jq -r .mode "$cfg")
     signin=$(jq -r 'if .oauth then "microsoft" elif .mode == "imap" then "password" else "" end' "$cfg")
-    [[ "$(jq -r '.approve_new' "$cfg")" == false ]] && gate=off
-    [[ "$(jq -r '.approve_inbound' "$cfg")" == false ]] && door=off
-    [[ "$(jq -r '.check_sender' "$cfg")" == false ]] && sender=off
-    cap=$(jq -r '.daily_cap // 50' "$cfg")
+    [[ "$(jq -r '.approve_new' <<<"$eff")" == false ]] && gate=off
+    [[ "$(jq -r '.approve_inbound' <<<"$eff")" == false ]] && door=off
+    [[ "$(jq -r '.check_sender' <<<"$eff")" == false ]] && sender=off
+    cap=$(jq -r '.daily_cap // 50' <<<"$eff")
     # DIVE-8404: the owner's list, so the app's settings screen can show it.
-    allowed=$(jq -c '[(.allowed // [])[] | strings]' "$cfg" 2>/dev/null || echo '[]')
+    allowed=$(jq -c '[(.allowed // [])[] | strings]' <<<"$eff" 2>/dev/null || echo '[]')
     # DIVE-8409: does the mail server stamp a sender check this plugin believes (mail.ts mailboxTrust)?
     # unknown = it does not, so with the sender check on EVERY mail waits for the owner's tap;
     # exchange = only mail from inside the firm is confirmed. The app says so on its email sheet.
     if [[ "$mode" == local ]]; then server=own
-    elif [[ -n "$(jq -r '.trusted_authserv_id // empty' "$cfg")" ]]; then server=known
+    elif [[ -n "$(jq -r '.trusted_authserv_id // empty' <<<"$eff")" ]]; then server=known
     elif [[ "$(jq -r '.oauth.provider // empty' "$cfg")" == microsoft ]]; then server=known
     elif [[ "$(jq -r '.imap.host // "" | ascii_downcase' "$cfg")" =~ ^(imap\.gmail\.com|outlook\.office365\.com|([a-z0-9-]+\.)*outlook\.com|([a-z0-9-]+\.)*office365\.com)$ ]]; then server=known
-    elif [[ "$(jq -r '.exchange' "$cfg")" == true ]]; then server=exchange
+    elif [[ "$(jq -r '.exchange' <<<"$eff")" == true ]]; then server=exchange
     else server=unknown
     fi
     if [[ "$mode" == local ]]; then
@@ -836,6 +948,10 @@ email_disconnect() {
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email disconnect $agent"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local info chans next; info=$(_agent_json "$agent") || fail "$E_NOT_FOUND" "no agent named '$agent'"
+  # A lower limit the owner set stays until the owner says otherwise.
+  if jq -e '(.daily_cap | type) == "number" and .daily_cap < (if .signed_by_5dive == true then 20 else 50 end)' <<<"$(_eff "$agent")" >/dev/null 2>&1; then
+    _owner_only "$agent" "disconnect an address with its own daily limit"
+  fi
   chans=$(jq -r '.channels // "none"' <<<"$info")
   if [[ ",$chans," == *",email,"* ]]; then
     # DIVE-8404: email as the agent's only channel leaves grep nothing to print, and its exit 1 under
@@ -849,6 +965,9 @@ email_disconnect() {
     jq --arg a "$agent" 'del(.agents[$a])' "$MAIL_ETC/server.json" >"$tmp" && install -m 600 "$tmp" "$MAIL_ETC/server.json"; rm -f "$tmp"
   fi
   rm -f "$(_state_dir "$agent")/config.json" "$(_connector "$agent")" "$(_ms_pending "$agent")"
+  # The owner's settings, and who it mailed with, go when the owner disconnects: the next connect
+  # starts from the defaults. After an agent's own disconnect they wait for the next connect.
+  [[ -n "$(_caller_seat)" ]] || rm -f "$(_owner_file "$agent")" "$MAIL_SPOOL/known/$agent.json"
   _agent_note_off "$agent"
   email_audit disconnect "$agent"
   echo "$agent is off email. The mailbox password or Microsoft sign-in is deleted from this server; mail already received stays in its files."
@@ -857,8 +976,10 @@ email_disconnect() {
 _cfg_set() {  # <agent> <jq filter> [jq args...] — rewrite the agent's config, keeping its owner and mode
   local agent="$1" f="$2"; shift 2
   local cfg; cfg=$(_cfg "$agent"); [[ -r "$cfg" ]] || fail "$E_NOT_FOUND" "$agent has no email yet"
+  (( ! OWNER_ON )) || [[ -e "$(_owner_file "$agent")" ]] || fail "$E_NOT_FOUND" "$agent has no email yet"
   local tmp; tmp=$(mktemp)
-  jq "$@" "$f" "$cfg" >"$tmp" && [[ -s "$tmp" ]] || { rm -f "$tmp"; fail "$E_VALIDATION" "could not change $cfg"; }
+  jq "$@" "$f" <<<"$(_eff "$agent")" >"$tmp" && [[ -s "$tmp" ]] || { rm -f "$tmp"; fail "$E_VALIDATION" "could not change $cfg"; }
+  _owner_put "$agent" "$(cat "$tmp")"
   install -o "$(stat -c %u "$cfg")" -g "$(stat -c %g "$cfg")" -m 600 "$tmp" "$cfg"; rm -f "$tmp"
 }
 
@@ -869,6 +990,7 @@ email_gate() {
   v="${1:-}"
   [[ -n "$agent" && "$v" =~ ^(on|off)$ ]] || fail "$E_USAGE" "usage: sudo 5dive email gate <agent> [send|inbound|sender|spam|virus] on|off"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email gate $agent $which $v"
+  [[ "$v" == on ]] || _owner_only "$agent" "turn off a check on mail"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local on; on=$([[ "$v" == on ]] && echo true || echo false)
   if [[ "$which" == spam || "$which" == virus ]]; then
@@ -912,6 +1034,7 @@ email_allow() {
   done
   [[ -n "$agent" && ${#list[@]} -gt 0 ]] || fail "$E_USAGE" "usage: sudo 5dive email allow <agent> <address|@domain>... [--remove]"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email allow $agent …"
+  (( rm )) || _owner_only "$agent" "let someone mail without asking"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local j; j=$(printf '%s\n' "${list[@]}" | jq -R . | jq -sc .)
   if (( rm )); then
@@ -928,10 +1051,13 @@ email_cap() {
   local agent="${1:-}" n="${2:-}"
   [[ -n "$agent" && "$n" =~ ^[0-9]{1,4}$ ]] || fail "$E_USAGE" "usage: sudo 5dive email cap <agent> <mails a day>"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root"
+  _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local cfg; cfg=$(_cfg "$agent"); [[ -r "$cfg" ]] || fail "$E_NOT_FOUND" "$agent has no email yet"
-  local tmp; tmp=$(mktemp)
-  jq --argjson n "$n" '.daily_cap = $n' "$cfg" >"$tmp"
-  install -o "$(stat -c %u "$cfg")" -g "$(stat -c %g "$cfg")" -m 600 "$tmp" "$cfg"; rm -f "$tmp"
+  # Lowering the limit is open to a seat; raising it is the owner's. A missing or odd value counts as 0.
+  local now; now=$(jq -r '.daily_cap // 50 | if type == "number" then floor else 0 end' <<<"$(_eff "$agent")" 2>/dev/null || echo 0)
+  (( 10#$n <= now )) || _owner_only "$agent" "raise the daily mail limit"
+  n=$((10#$n))
+  _cfg_set "$agent" '.daily_cap = $n' --argjson n "$n"
   "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || true
   echo "$agent may send $n mails a day."
 }
@@ -1743,6 +1869,7 @@ _server_status() {
 _email_main() {
   [[ "${1:-}" == agent ]] && shift
   _server_refresh
+  _owner_migrate
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift
   case "$sub" in
     connect) email_connect "$@" ;;
