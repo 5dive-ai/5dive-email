@@ -194,6 +194,31 @@ _box_api_key() {
   _read_secret "$CONNECTORD_ENV" CONNECTORD_TOKEN
 }
 
+# DIVE-11276: owner-only settings. The same rule as the CLI's _people_caller_seat:
+# an agent-* caller is that agent; `claude` is the main agent unless the call came
+# from the app (shelld), a login session or the office panel, which run as claude
+# too and are told apart by their cgroup; anyone else is the owner's side.
+CGROUP_FILE=/proc/self/cgroup PASSWD_FILE=/etc/passwd   # no env override, on purpose
+_owner_surface() {
+  local cg; cg=$(awk '/^[0-9]+:name=systemd:/ { v1 = $0 } /^0::/ { v2 = $0 } END { l = v1 ? v1 : v2; sub(/^[^:]*:[^:]*:/, "", l); print l }' "$CGROUP_FILE" 2>/dev/null) || return 1
+  [[ "$cg" == /system.slice/shelld.service ]] && return 0
+  [[ "$cg" =~ ^/user\.slice/user-[0-9]+\.slice/session-[^/]+\.scope$ ]] && return 0
+  [[ "$cg" =~ ^/system\.slice/system-5dive\\x2dlocal\\x2dpanel\.slice/5dive-local-panel@[^/]+\.service$ ]]
+}
+_caller_seat() {  # the agent behind this sudo, empty when it is the owner
+  local uid="${SUDO_UID:-}" who
+  [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]] || return 0
+  who=$(awk -F: -v u="$uid" '$3 == u { print $1; exit }' "$PASSWD_FILE" 2>/dev/null)
+  case "$who" in
+    agent-*) printf '%s' "${who#agent-}" ;;
+    claude) _owner_surface || printf claude ;;
+  esac
+}
+_owner_only() {  # <agent whose setting it is> <what would change>
+  local seat; seat=$(_caller_seat)
+  [[ -z "$seat" ]] || fail "$E_PERMISSION" "only the owner can $2, not an agent ($seat). Nothing changed. Ask your owner to do it in the 5dive app: $1 > Email."
+}
+
 _offline() { [[ -e "$LOCAL_ONLY_FILE" ]] && ! grep -qxF email "$LOCAL_ONLY_ALLOW_FILE" 2>/dev/null; }
 
 # DIVE-10628: make ~/.claude/channels/email ONE DIR AT A TIME, each the seat's.
@@ -349,6 +374,12 @@ email_connect() {
   done
   [[ -n "$agent" ]] || fail "$E_USAGE" "usage: 5dive email connect <agent> --address=<a> [--provider=google|other] | --self-hosted"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email connect $agent …"
+  # An agent may run connect for its owner (the settings are carried over), but whose
+  # sender check is believed is the owner's word.
+  if [[ -n "$asid" && "$asid" != "$(jq -r '.trusted_authserv_id // empty' "$(_cfg "$agent")" 2>/dev/null || true)" ]] \
+     || [[ -n "$exch" && "$(jq -r '.exchange' "$(_cfg "$agent")" 2>/dev/null || true)" != true ]]; then
+    _owner_only "$agent" "say which mail server's sender check is believed"
+  fi
   local info; info=$(_agent_check "$agent")
   [[ -n "$name" ]] || name="${agent^}"
   name=$(printf '%s' "$name" | tr -d '\000-\037"' | cut -c1-64)
@@ -836,6 +867,10 @@ email_disconnect() {
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email disconnect $agent"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local info chans next; info=$(_agent_json "$agent") || fail "$E_NOT_FOUND" "no agent named '$agent'"
+  # A lower limit the owner set stays until the owner says otherwise.
+  if jq -e '(.daily_cap | type) == "number" and .daily_cap < (if .signed_by_5dive == true then 20 else 50 end)' "$(_cfg "$agent")" >/dev/null 2>&1; then
+    _owner_only "$agent" "disconnect an address with its own daily limit"
+  fi
   chans=$(jq -r '.channels // "none"' <<<"$info")
   if [[ ",$chans," == *",email,"* ]]; then
     # DIVE-8404: email as the agent's only channel leaves grep nothing to print, and its exit 1 under
@@ -869,6 +904,7 @@ email_gate() {
   v="${1:-}"
   [[ -n "$agent" && "$v" =~ ^(on|off)$ ]] || fail "$E_USAGE" "usage: sudo 5dive email gate <agent> [send|inbound|sender|spam|virus] on|off"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email gate $agent $which $v"
+  [[ "$v" == on ]] || _owner_only "$agent" "turn off a check on mail"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local on; on=$([[ "$v" == on ]] && echo true || echo false)
   if [[ "$which" == spam || "$which" == virus ]]; then
@@ -912,6 +948,7 @@ email_allow() {
   done
   [[ -n "$agent" && ${#list[@]} -gt 0 ]] || fail "$E_USAGE" "usage: sudo 5dive email allow <agent> <address|@domain>... [--remove]"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email allow $agent …"
+  (( rm )) || _owner_only "$agent" "let someone mail without asking"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local j; j=$(printf '%s\n' "${list[@]}" | jq -R . | jq -sc .)
   if (( rm )); then
@@ -928,7 +965,12 @@ email_cap() {
   local agent="${1:-}" n="${2:-}"
   [[ -n "$agent" && "$n" =~ ^[0-9]{1,4}$ ]] || fail "$E_USAGE" "usage: sudo 5dive email cap <agent> <mails a day>"
   [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root"
+  _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local cfg; cfg=$(_cfg "$agent"); [[ -r "$cfg" ]] || fail "$E_NOT_FOUND" "$agent has no email yet"
+  # Lowering the limit is open to a seat; raising it is the owner's. A missing or odd value counts as 0.
+  local now; now=$(jq -r '.daily_cap // 50 | if type == "number" then floor else 0 end' "$cfg" 2>/dev/null || echo 0)
+  (( 10#$n <= now )) || _owner_only "$agent" "raise the daily mail limit"
+  n=$((10#$n))
   local tmp; tmp=$(mktemp)
   jq --argjson n "$n" '.daily_cap = $n' "$cfg" >"$tmp"
   install -o "$(stat -c %u "$cfg")" -g "$(stat -c %g "$cfg")" -m 600 "$tmp" "$cfg"; rm -f "$tmp"
