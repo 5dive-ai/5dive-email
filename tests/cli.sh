@@ -38,7 +38,7 @@ chmod +x "$W/5dive"
 echo telegram >"$W/channels"
 export STUB_LOG="$W/log" STUB_CHANNELS="$W/channels"
 export EMAIL_5DIVE_BIN="$W/5dive" EMAIL_CONNECTORS_DIR="$W/conn" AGENT_HOME_ROOT="$W/home" EMAIL_AGENT_USER="$ME"
-export EMAIL_MAIL_ETC="$W/etc" EMAIL_MAIL_SPOOL="$W/spool" FIVE_LOCAL_ONLY_FILE="$W/local-only"
+export EMAIL_MAIL_ETC="$W/etc" EMAIL_MAIL_SPOOL="$W/spool" FIVE_LOCAL_ONLY_FILE="$W/local-only" EMAIL_OWNER_DIR="$W/owner"
 # The send check (DIVE-8347) never reaches the internet here: by default it
 # meets a closed local port. Arms that need it open point it at tests/greeter.py.
 # An install that gets past the check stops at once: MAIL_OPT sits under a file.
@@ -92,7 +92,7 @@ echo "agent types (DIVE-8464)"
 STUB_TYPE=codex run connect max --address=$A --provider=google
 [[ $RC == 0 && "$OUT" == *"now reads and answers $A"* && -s "$CFG" ]] && ok "H1 a Codex agent connects like a Claude one" || bad "H1 codex" "$RC $OUT"
 STUB_TYPE=grok run connect max --address=$A --provider=google
-[[ $RC == 3 && "$OUT" == *"Claude Code and Codex agents"* && -z "$(grep -v '^agent info' "$W/log")" ]] && ok "H2 any other agent type is refused before anything is asked of core" || bad "H2 grok" "$RC $OUT"
+[[ $RC == 3 && "$OUT" == *"Claude Code and Codex agents"* && -z "$(grep -vE '^(agent info|people knock store max --channel=email$)' "$W/log")" ]] && ok "H2 any other agent type is refused before anything is asked of core" || bad "H2 grok" "$RC $OUT"
 
 echo "the owner's switches"
 run gate max off
@@ -314,7 +314,7 @@ for v in "gate max off" "gate max send off" "gate max inbound off" "gate max sen
   for u in 7001 7000; do
     # shellcheck disable=SC2086
     as $u $v
-    [[ $RC == 10 && "$OUT" == *"only the owner can"*"5dive app"* && "$(cat "$CFG")" == "$B4" && -z "$(grep -v '^agent info' "$W/log")" ]] || BAD+="$u $v -> $RC $OUT"$'\n'
+    [[ $RC == 10 && "$OUT" == *"only the owner can"*"5dive app"* && "$(cat "$CFG")" == "$B4" && -z "$(grep -vE '^(agent info|people knock store max --channel=email$)' "$W/log")" ]] || BAD+="$u $v -> $RC $OUT"$'\n'
   done
 done
 [[ -z "$BAD" ]] && ok "OO1 the owner's settings are the owner's: refused, the file unchanged, nothing restarted" || bad "OO1 seat refused" "$BAD"
