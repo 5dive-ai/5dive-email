@@ -206,11 +206,16 @@ _box_api_key() {
 # an agent-* caller is that agent; `claude` is the main agent unless the call came
 # from the app (shelld), a login session or the office panel, which run as claude
 # too and are told apart by their cgroup; anyone else is the owner's side.
+# DIVE-11539: a team hired from the app is set up in a unit of its own, where shelld
+# is out of sight. The CLI reads who asked before the hand-over and names the unit by
+# it (_team_import_unit, DIVE-11457): 5dive-owner-team-import-* is the owner's,
+# 5dive-team-import-* an agent's. Same proof as the CLI's _create_caller_is_agent.
 CGROUP_FILE=/proc/self/cgroup PASSWD_FILE=/etc/passwd   # no env override, on purpose
 _owner_surface() {
   local cg; cg=$(awk '/^[0-9]+:name=systemd:/ { v1 = $0 } /^0::/ { v2 = $0 } END { l = v1 ? v1 : v2; sub(/^[^:]*:[^:]*:/, "", l); print l }' "$CGROUP_FILE" 2>/dev/null) || return 1
   [[ "$cg" == /system.slice/shelld.service ]] && return 0
   [[ "$cg" =~ ^/user\.slice/user-[0-9]+\.slice/session-[^/]+\.scope$ ]] && return 0
+  [[ "$cg" =~ ^/system\.slice/5dive-owner-team-import-[a-z0-9-]+\.service$ ]] && return 0
   [[ "$cg" =~ ^/system\.slice/system-5dive\\x2dlocal\\x2dpanel\.slice/5dive-local-panel@[^/]+\.service$ ]]
 }
 _caller_seat() {  # the agent behind this sudo, empty when it is the owner
