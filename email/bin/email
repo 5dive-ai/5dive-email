@@ -1311,7 +1311,7 @@ _app_give_addresses() {  # <domain> all|new|moved:<old domain>
   fi
   echo
   echo "Every agent here has its own address now: <agent>@$domain ($n agents)."
-  echo "Mail to them arrives as a chat. Each agent sends at most 20 mails a day and 2 a minute,"
+  echo "Mail to them arrives as a chat. Each agent sends at most 50 mails a day and 2 a minute,"
   echo "this server 100 a day, and a first mail to a new address waits for your tap."
   echo "A new agent gets its address by itself."
 }
@@ -1585,7 +1585,7 @@ _server_setup() {
     trap '_job_end $?' EXIT
   fi
   # DIVE-9864: every agent at <agent>@<this box's name>.5dive.app. 5dive signs
-  # and counts each outgoing mail (20 a day per agent, 100 per server), so the
+  # and counts each outgoing mail (50 a day per agent, 100 per server), so the
   # box makes no key and needs no DNS of its own.
   local signer=null app_helo=""
   if (( app )); then
@@ -1901,7 +1901,7 @@ _server_status() {
   echo "relay:      $(jq -r '.relay.host // "none (straight to the recipient)"' "$conf")"
   _filters_line
   if jq -e '.signer' "$conf" >/dev/null 2>&1; then
-    echo "sending:    signed by 5dive (20 mails a day per agent, 100 per server; a first mail to someone new waits for your tap)"
+    echo "sending:    signed by 5dive (50 mails a day per agent, 100 per server; a first mail to someone new waits for your tap)"
   elif _our_domain "$domain"; then
     echo "sending:    no: 5dive's domain, connect a mailbox (Gmail or Outlook) or your firm's domain. Mail to agents on this server still goes."
   elif ! jq -e '.relay.host' "$conf" >/dev/null 2>&1 && ! _offline; then

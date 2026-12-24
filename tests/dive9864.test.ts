@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { relaxedBodyHash, splitMail, signVia, reportVia, signerAuth, signerWhy, isBoxAppName, outsideSendBlock, type Signer } from '../email/mail.ts'
+import { relaxedBodyHash, splitMail, signVia, reportVia, bounceScope, bounceAdvice, ownerPausedLine, signerAuth, signerWhy, isBoxAppName, outsideSendBlock, type Signer } from '../email/mail.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'dive9864-'))
 const tokenFile = join(dir, 'connectord.env')
@@ -53,8 +53,8 @@ describe('signVia', () => {
     expect(r.ok).toBe(false)
   })
   test('a full day or a pause is "try later" (451); a refusal is final (550); words the agent can act on', async () => {
-    const cap = await signVia(S, 'felix', 'a@example.com', MAIL, fakeFetch(429, { error: 'cap', why: 'felix sent its 20 mails today' }))
-    expect(cap).toEqual({ ok: false, code: 451, why: 'felix sent its 20 mails today. Sending opens again after midnight UTC.' })
+    const cap = await signVia(S, 'felix', 'a@example.com', MAIL, fakeFetch(429, { error: 'cap', why: 'felix sent its 50 mails today' }))
+    expect(cap).toEqual({ ok: false, code: 451, why: 'felix sent its 50 mails today. Sending opens again after midnight UTC.' })
     const ro = await signVia(S, 'felix', 'a@example.com', MAIL, fakeFetch(403, { error: 'receive_only', why: 'self_hosted' }))
     expect(ro.ok === false && ro.code).toBe(550)
     expect(ro.ok === false && ro.why).toContain('receive mail')
@@ -73,17 +73,51 @@ describe('signVia', () => {
     expect(calls.length).toBe(0)
   })
   test('every refusal code has words', () => {
-    for (const e of ['cap', 'pace', 'paused', 'stopped', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable']) expect(signerWhy(e, undefined).length).toBeGreaterThan(10)
+    for (const e of ['cap', 'pace', 'paused', 'stopped', 'bounced_address', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable']) expect(signerWhy(e, undefined).length).toBeGreaterThan(10)
   })
 })
 
 describe('reportVia', () => {
-  test('a bounce is reported for the agent; the answer says paused or stopped', async () => {
+  test('a bounce is reported with the agent and the address; the answer comes back whole', async () => {
     const calls: Call[] = []
-    expect(await reportVia(S, 'felix', 'bounce', fakeFetch(200, { paused_hours: 24, stopped: false }, calls))).toEqual({ paused_hours: 24, stopped: false })
+    const said = { paused_hours: 0, stopped: false, bounced: 1 }
+    expect(await reportVia(S, 'felix', 'bounce', 'guset@example.com', fakeFetch(200, said, calls))).toEqual(said)
     expect(calls[0].url).toBe('https://api.example.com/server/mail/report')
-    expect(JSON.parse(String(calls[0].init.body))).toEqual({ agent: 'felix', kind: 'bounce' })
-    expect(await reportVia(S, 'felix', 'bounce', fakeFetch(503, {}))).toBe(null)
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({ agent: 'felix', kind: 'bounce', to: 'guset@example.com' })
+    expect(await reportVia(S, 'felix', 'bounce', 'guset@example.com', fakeFetch(503, {}))).toBe(null)
+  })
+})
+
+describe('DIVE-11546: what a bounce shuts, in true words', () => {
+  test('one bad address: the agent keeps writing to everyone else, and nothing is said to be paused', () => {
+    const r = { paused_hours: 0, stopped: false, bounced: 1 }
+    expect(bounceScope(r)).toBe('address')
+    expect(bounceAdvice(r)).toContain('You can still write to everyone else')
+    expect(bounceAdvice(r)).not.toMatch(/paused/)
+  })
+  test('three in a day: paused, with the count, to the agent and the owner', () => {
+    const r = { paused_hours: 24, stopped: false, bounced: 3 }
+    expect(bounceScope(r)).toBe('agent')
+    expect(bounceAdvice(r)).toMatch(/^3 of your mails bounced in a day, so sending from this address is paused for 24 hours/)
+    expect(ownerPausedLine('agent', 'Desk', 'desk@inn.example', 3)).toBe('Email: 3 mails from Desk (desk@inn.example) came back in one day, so Desk sends no mail for 24 hours. Receiving still works.')
+  })
+  test('the older API (one bounce paused, no count) is still told as it was', () => {
+    const r = { paused_hours: 24, stopped: false }
+    expect(bounceScope(r)).toBe('agent')
+    expect(bounceAdvice(r)).toMatch(/^Sending from this address is paused for 24 hours/)
+    expect(ownerPausedLine('agent', 'Desk', 'desk@inn.example', 0)).toContain('a mail from Desk (desk@inn.example) bounced, so Desk sends no mail for 24 hours')
+  })
+  test('the whole server; and no answer claims nothing', () => {
+    expect(bounceScope({ paused_hours: 0, stopped: true, bounced: 1 })).toBe('server')
+    expect(bounceAdvice({ stopped: true })).toContain('no mail for 30 days')
+    expect(ownerPausedLine('server', 'Desk', 'desk@inn.example', 1)).not.toMatch(/three/i)
+    expect(bounceScope(null)).toBeNull()
+    expect(bounceAdvice(null)).toBe('')
+  })
+  test('a blocked address is final (550), and says the rest still goes', async () => {
+    const r = await signVia(S, 'felix', 'guset@example.com', MAIL, fakeFetch(403, { error: 'bounced_address', why: 'an earlier mail from felix to guset@example.com bounced, so it gets no more for 7 days; mail to everyone else still goes' }))
+    expect(r.ok === false && r.code).toBe(550)
+    expect(r.ok === false && r.why).toMatch(/everyone else still goes\. Check the address/)
   })
 })
 
@@ -120,7 +154,7 @@ describe("Partner mail: a partner's mail domain, signed centrally", () => {
     expect(outsideSendBlock({ domain: 'calm-lake.mail.example', ...none })).toContain('DNS records for calm-lake.mail.example')
   })
   test("the signer's words name no platform", () => {
-    for (const e of ['cap', 'pace', 'paused', 'stopped', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable'])
+    for (const e of ['cap', 'pace', 'paused', 'stopped', 'bounced_address', 'receive_only', 'signed_before', 'bad_mail', 'dark', 'unavailable'])
       for (const why of [undefined, 'not_hetzner', 'self_hosted'])
         expect(signerWhy(e, why)).not.toMatch(/5dive/i)
   })

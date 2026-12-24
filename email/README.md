@@ -118,6 +118,8 @@ The doors, on by default:
 - Cards about new senders come at most once an hour; the rest wait their turn.
   Answering one sends the next at once.
 - At most 50 mails a day per agent (`sudo 5dive email cap mike <n>`).
+- On a 5dive.app address, a mail that bounces shuts only that address for that agent, for 7 days.
+  Three bounced addresses in a day pause the agent's sending for 24 hours, and you are told.
 - Mail is outside text: while the newest message is an email, the agent will
   not run root commands, pay, delete, or change settings or access until the
   owner says yes on their own channel.

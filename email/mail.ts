@@ -878,7 +878,7 @@ export const noticeLine = (site: string) => `[A notice from ${site}. Open ${site
 // ── DIVE-9864: <agent>@<name>.5dive.app, signed by 5dive ─────────────────────
 // On a 5dive.app address the box holds no signing key: it asks the 5dive API
 // for one DKIM-Signature per mail (POST /server/mail/sign), and the API counts
-// first (20 a day per agent, 100 per server, one recipient per mail). Only the
+// first (50 a day per agent, 100 per server, one recipient per mail). Only the
 // header block and a hash of the body leave the box, never the body. Why the
 // API and not the box: 5dive-api src/lib/agent-mail.ts.
 // DIVE-11025: key_file is the box's own key for the API (box-api.env, BOX_API_TOKEN); a server.json
@@ -934,8 +934,10 @@ export function signerWhy(error: string, why: string | undefined): string {
     case 'cap': return `${why ?? 'the daily limit is reached'}. Sending opens again after midnight UTC.`
     // DIVE-9924: the per-minute pace; 5dive's words say when sending opens again.
     case 'pace': return `${why ?? 'too many mails this minute; sending opens again in a minute'}. Send this mail again then, once.`
-    case 'paused': return why ?? 'a mail bounced, so sending is paused for a day.'
-    case 'stopped': return 'this server sends no mail for 30 days: three mails bounced or were marked spam.'
+    case 'paused': return why ?? 'too many mails bounced today, so sending is paused for a day.'
+    case 'stopped': return 'this server sends no mail for 30 days: too many of its mails bounced or were marked spam.'
+    // DIVE-11546: only this address is shut; the agent keeps writing to everyone else.
+    case 'bounced_address': return `${why ?? 'an earlier mail to this address bounced; mail to everyone else still goes'}. Check the address with the person.`
     case 'receive_only': return why === 'self_hosted' || why === 'not_hetzner'
       ? 'this server can receive mail at its own address but not send yet.'
       : `this server cannot send yet (${why ?? 'not ready'}).`
@@ -969,21 +971,47 @@ export async function signVia(s: Signer, agent: string, to: string, raw: Buffer,
   return { ok: false, code, why: signerWhy(j.error ?? 'unavailable', j.why) }
 }
 
-/** Tell 5dive a mail of this agent bounced: it pauses the agent's sending a day. Best effort. */
-export async function reportVia(s: Signer, agent: string, kind: 'bounce' | 'complaint', f: typeof fetch = fetch): Promise<{ paused_hours?: number; stopped?: boolean } | null> {
+/** What 5dive did about a bounce: paused_hours 0 = only that address is blocked (DIVE-11546); `bounced` = the agent's bounced addresses in 24 hours. */
+export type Reported = { paused_hours?: number; stopped?: boolean; bounced?: number }
+
+/** Tell 5dive this agent's mail to `to` bounced: it blocks that address, and pauses the agent when several bounce in a day. Best effort. */
+export async function reportVia(s: Signer, agent: string, kind: 'bounce' | 'complaint', to: string, f: typeof fetch = fetch): Promise<Reported | null> {
   const auth = signerAuth(s)
   if (!auth) return null
   try {
     const res = await f(`${s.api.replace(/\/+$/, '')}/server/mail/report`, {
       method: 'POST',
       headers: { authorization: auth, 'content-type': 'application/json' },
-      body: JSON.stringify({ agent, kind }),
+      body: JSON.stringify({ agent, kind, to }),
       signal: AbortSignal.timeout(20_000),
     })
-    return res.ok ? ((await res.json()) as { paused_hours?: number; stopped?: boolean }) : null
+    return res.ok ? ((await res.json()) as Reported) : null
   } catch {
     return null
   }
+}
+
+/** What a bounce shut: the whole server, this agent, or only the address. Null: 5dive was not told (or did not answer). */
+export function bounceScope(r: Reported | null | undefined): 'server' | 'agent' | 'address' | null {
+  if (!r) return null
+  return r.stopped ? 'server' : (r.paused_hours ?? 0) > 0 ? 'agent' : 'address'
+}
+
+/** The agent's words after "did not arrive": what it may still send. */
+export function bounceAdvice(r: Reported | null | undefined): string {
+  switch (bounceScope(r)) {
+    case 'server': return 'This server now sends no mail for 30 days: too many of its mails bounced or were marked spam.'
+    case 'agent': return `${(r!.bounced ?? 0) > 1 ? `${r!.bounced} of your mails bounced in a day, so sending` : 'Sending'} from this address is paused for 24 hours, so bad addresses cannot hurt everyone's mail. Check each address before you write again.`
+    case 'address': return 'Do not write to this address again: check it with the person first. You can still write to everyone else.'
+    default: return ''
+  }
+}
+
+/** The owner's one line when sending stopped. `bounced` is absent from an older API, where one bounce paused the agent. */
+export function ownerPausedLine(what: 'agent' | 'server', who: string, address: string, bounced: number): string {
+  if (what === 'server') return `Email: this server sends no mail for 30 days. Too many of its mails bounced or were marked spam. ${who} can still receive mail.`
+  const did = bounced > 1 ? `${bounced} mails from ${who} (${address}) came back in one day, so` : `a mail from ${who} (${address}) bounced, so`
+  return `Email: ${did} ${who} sends no mail for 24 hours. Receiving still works.`
 }
 
 // ── DIVE-9887: «expecting mail from <site>» ──────────────────────────────────
