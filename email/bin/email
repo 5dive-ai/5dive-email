@@ -1044,7 +1044,7 @@ email_gate() {
     "send on")     echo "$agent asks you before a first mail to a new outside address." ;;
     "send off")    echo "$agent now mails anyone without asking (the daily limit still holds)." ;;
     "inbound on")  echo "A first mail from someone unknown now waits for your Allow before $agent sees it." ;;
-    "inbound off") echo "Anyone's mail now reaches $agent (a No you gave before still holds). Mail is still treated as outside text." ;;
+    "inbound off") echo "Mail from new people now reaches $agent without your tap (a No you gave before still holds). A sender that could not be confirmed still waits for you. Mail is still treated as outside text." ;;
   esac
 }
 

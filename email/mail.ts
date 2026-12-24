@@ -359,8 +359,9 @@ export function gateFor(cfg: Config, s: State, addr: string): Gate {
 // card says so. `check` is that verdict; omitted = not checked (owner switch off).
 export function inboundGate(cfg: Config, s: State, addr: string, check?: SenderCheck): Gate {
   if (s.refused.includes(addr)) return 'refused'
-  if (cfg.approve_inbound === false) return 'free'
+  // Before the open door (DIVE-11539): an owner who lets strangers in has not said a faked colleague may come too.
   if (check && !check.ok && cfg.check_sender !== false) return 'ask'
+  if (cfg.approve_inbound === false) return 'free'
   if (s.known.includes(addr) || s.approved.includes(addr)) return 'free'
   if (freeDomains(cfg).includes(domainOf(addr)) || preAllowed(cfg, addr)) return 'free'
   return 'ask'
@@ -847,7 +848,8 @@ export function doorSlotFree(s: State, now = Date.now(), every = DOOR_EVERY_MS):
 // unanswered all night. With the owner's door off (approve_inbound:false) they
 // reach the agent at once, still as outside text. Each mail costs the owner's AI
 // plan a turn, so only this many NEW people an hour go in; the rest wait their
-// turn here and go in by themselves. People the agent knows never wait.
+// turn here and go in by themselves. People the agent knows never wait. A sender
+// that could not be confirmed still waits for the owner's tap (inboundGate).
 export const OPEN_DOOR_HOURLY = 30
 export function openDoorStranger(cfg: Config, s: State, addr: string, check?: SenderCheck): boolean {
   return cfg.approve_inbound === false && inboundGate({ ...cfg, approve_inbound: true }, s, addr, check) === 'ask'

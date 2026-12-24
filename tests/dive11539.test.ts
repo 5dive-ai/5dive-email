@@ -1,6 +1,6 @@
 // DIVE-11539 — an open door for a hotel's desk, and notices from sites the owner named.
 import { describe, expect, test } from 'bun:test'
-import { emptyState, readState, noticeSite, openDoorSlot, openDoorStranger, OPEN_DOOR_HOURLY, type Config } from '../email/mail.ts'
+import { emptyState, readState, inboundGate, noticeSite, openDoorSlot, openDoorStranger, OPEN_DOOR_HOURLY, type Config } from '../email/mail.ts'
 
 const cfg = { address: 'desk@h.example.com', mode: 'local', smtp: {} as any, approve_inbound: false } as Config
 const T = Date.parse('2026-12-24T01:00:00Z'), OK = { ok: true, why: 'dkim=pass' }
@@ -11,6 +11,13 @@ describe('open door', () => {
     const c = { ...cfg, allowed: ['@agency.test'] }
     expect(['new@guest.test', 'back@guest.test', 'x@agency.test', 'no@guest.test'].map(a => openDoorStranger(c, s, a, OK))).toEqual([true, false, false, false])
     expect(openDoorStranger({ ...c, approve_inbound: true }, s, 'new@guest.test', OK)).toBe(false)
+  })
+  test('open to strangers, not to fakes: an unconfirmed stranger, colleague or known sender still waits', () => {
+    const s = emptyState(); s.known = ['back@guest.test']; const no = { ok: false, why: 'dkim=fail' }
+    const all = ['new@guest.test', 'theo@h.example.com', 'back@guest.test']
+    expect(all.map(a => inboundGate(cfg, s, a, OK))).toEqual(['free', 'free', 'free'])
+    expect(all.map(a => inboundGate(cfg, s, a, no))).toEqual(['ask', 'ask', 'ask'])
+    expect(inboundGate({ ...cfg, check_sender: false }, s, 'new@guest.test', no)).toBe('free')
   })
   test('so many an hour, then again the next hour; the count survives a restart', () => {
     let s = emptyState()
