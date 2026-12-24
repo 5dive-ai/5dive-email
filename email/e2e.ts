@@ -507,6 +507,14 @@ try {
     check('22d. dropped as before: a faked notice, another site\'s bulk mail, an auto-reply', !has(6) && !has(7) && !has(8) && (log().match(/\tdropped\t/g) ?? []).length === 3, log())
     const r22: any = await c2.callTool({ name: 'reply', arguments: { chat_id: n5?.meta.chat_id, text: 'Yes, it is.' } })
     check('22e. an email answer to a notice is refused, with where to answer', !!r22.isError && String(r22.content?.[0]?.text).includes('answer in its own inbox'), JSON.stringify(r22))
+    // DIVE-11546: the daily limit is read for each mail, so a new one counts without a restart.
+    const limit22 = async (n: number) => {
+      const f = join(dState, 'config.json'); writeFileSync(f, JSON.stringify({ ...JSON.parse(readOr(f)), daily_cap: n }))
+      const r: any = await c2.callTool({ name: 'reply', arguments: { chat_id: has(1)!.meta.chat_id, text: 'Yes, from 7.' } })
+      return String(r.content?.[0]?.text)
+    }
+    const l0 = await limit22(0), l50 = await limit22(50)
+    check('22j. a changed daily limit counts at the next mail, no restart', l0.includes('the daily limit of mails is reached (0)') && !l50.includes('daily limit'), `${l0} | ${l50}`)
     const st22 = JSON.parse(readOr(join(dState, 'state.json')))
     st22.open_door.at = new Date(Date.now() - 3700_000).toISOString()
     await c2.close(); writeFileSync(join(dState, 'state.json'), JSON.stringify(st22))

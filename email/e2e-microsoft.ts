@@ -123,7 +123,7 @@ Hi Mike, can you send a quote?
 `)
   const m3 = await until(() => inbound.find(i => i.meta.user_id === BOB), 25_000)
   check('M3. a mail in the Outlook mailbox reaches the agent as a channel message', !!m3 && m3.content.includes('can you send a quote') && m3.meta.subject === 'Quote for 40 chairs', JSON.stringify(inbound))
-  check('M3b. it is marked read in the mailbox', box.mails[0]?.seen === true)
+  check('M3b. it is marked read in the mailbox', !!(await until(() => box.mails[0]?.seen === true, 5_000)))
 
   // M4
   const rtBefore = JSON.parse(readFileSync(cfgPath, 'utf8')).oauth.refresh_token

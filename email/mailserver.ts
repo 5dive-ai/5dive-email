@@ -51,7 +51,7 @@ import { authenticate } from 'mailauth'
 import { hostname as osHost, networkInterfaces } from 'node:os'
 import { SMTPServer } from 'smtp-server'
 import nodemailer from 'nodemailer'
-import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, OWNER_DIR as OWNER_HOME, ownerRecord, ownerAnswers, ownerState, withOwner, gateFor, inboundGate, senderCheck, remember, type Config, type OwnerRecord, type State, type Endpoint, type SpamVerdict, type Signer } from './mail.ts'
+import { normAddr, domainOf, stripHeaders, headerValues, parseAuthResults, rspamdVerdict, builtinSpam, clamdVerdict, filterHeaderValue, FILTER_HEADER, isOurDomain, isBoxAppName, outsideSendBlock, signVia, reportVia, bounceScope, bounceAdvice, OWNER_DIR as OWNER_HOME, ownerRecord, ownerAnswers, ownerState, withOwner, gateFor, inboundGate, senderCheck, remember, type Config, type OwnerRecord, type State, type Endpoint, type SpamVerdict, type Signer, type Reported } from './mail.ts'
 
 const CONF = process.env.OAMAIL_CONFIG || '/etc/5dive/mail/server.json'
 const SPOOL = process.env.OAMAIL_SPOOL || '/var/lib/5dive/mail'
@@ -460,12 +460,11 @@ async function deliverJob(j: Job): Promise<{ left: string[]; permanent: string[]
   return { left, permanent, error }
 }
 
-function bounce(j: Job, rcpts: string[], why: string, paused?: { stopped?: boolean }) {
+function bounce(j: Job, rcpts: string[], why: string, reported?: Reported | null) {
   const a = localAgent(conf, j.from)
   if (!a) return
-  const pause = !paused ? '' : paused.stopped
-    ? '\r\n\r\nThis server now sends no mail for 30 days: three mails bounced or were marked spam.'
-    : '\r\n\r\nSending from this address is paused for 24 hours, so one bad address cannot hurt everyone\'s mail. Check the address before you write again.'
+  const scope = bounceScope(reported)
+  const advice = bounceAdvice(reported)
   const note = [
     `From: OpenAgent Mail <postmaster@${conf.domain}>`,
     `To: ${j.from}`,
@@ -476,10 +475,10 @@ function bounce(j: Job, rcpts: string[], why: string, paused?: { stopped?: boole
     // Only this server writes it: the MX and submission strip any X-OpenAgent-* a sender wrote.
     'X-OpenAgent-Bounce: 1',
     // DIVE-9864: the channel also tells the owner when sending was paused.
-    ...(paused ? [`X-OpenAgent-Paused: ${paused.stopped ? 'server' : 'agent'}`] : []),
+    ...(scope === 'server' || scope === 'agent' ? [`X-OpenAgent-Paused: ${scope}`, `X-OpenAgent-Bounced: ${Math.floor(Number(reported?.bounced) || 0)}`] : []),
     'Content-Type: text/plain; charset=utf-8',
     '',
-    `Your mail to ${rcpts.join(', ')} did not arrive: ${why.slice(0, 500)}${pause}`,
+    `Your mail to ${rcpts.join(', ')} did not arrive: ${why.slice(0, 500)}${advice && `\r\n\r\n${advice}`}`,
   ].join('\r\n')
   // A bounce is a note for the agent, not a person writing: marked so the
   // channel does not deliver it as a chat; it shows in the server log instead.
@@ -500,10 +499,10 @@ async function drain() {
       if (j.next > Date.now()) continue
       const r = await deliverJob(j)
       if (r.permanent.length) {
-        // DIVE-9864: on 5dive.app a hard bounce pauses this agent's sending (5dive counts it).
+        // On 5dive.app 5dive counts a hard bounce: it shuts that address, and pauses the agent when several bounce in a day (DIVE-11546). One recipient per signed mail.
         const agent = conf.signer ? localAgent(conf, j.from) : null
-        const paused = agent ? ((await reportVia(conf.signer!, agent, 'bounce')) ?? undefined) : undefined
-        bounce(j, r.permanent, r.error ?? 'refused', paused)
+        const reported = agent ? await reportVia(conf.signer!, agent, 'bounce', r.permanent[0]) : null
+        bounce(j, r.permanent, r.error ?? 'refused', reported)
         log(`out failed for good\tto=${r.permanent.join(',')}\t${r.error ?? ''}`) }
       if (!r.left.length) { rmSync(p, { force: true }); if (!r.permanent.length) log(`out delivered\tid=${j.id}\tto=${j.to.length}`); continue }
       j.to = r.left

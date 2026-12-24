@@ -66,7 +66,7 @@ import {
   verifySender, headerValues, parseFilterHeader, phishingSigns, readFiltered, ownerDigest, doorSlotFree, domainOf, FILTER_HEADER, isOurDomain, isBoxAppName, ourDomainText,
   OWNER_DIR as OWNER_HOME, ownerRecord, withOwner, ownerAnswers,
   openWindows, addWindow, expectedWindow, expectedView, EXPECT_DEFAULT_MIN, EXPECT_MAX_MIN, type ExpectWindow,
-  otherHostLink, openLinkAsk, otherHostLine, linkAnswerText, linkCardName, DAY_MS, type LinkAsk,
+  otherHostLink, openLinkAsk, otherHostLine, linkAnswerText, linkCardName, DAY_MS, type LinkAsk, ownerPausedLine,
 } from './mail.ts'
 
 // DIVE-11276: a test points these elsewhere, and only from a copy the caller owns
@@ -424,12 +424,9 @@ async function signInAgain(why: string) {
   if ((await p.exited) !== 0) say(`could not tell the owner the sign-in needs doing again: ${(await new Response(p.stderr).text()).trim().split('\n').pop()}`)
 }
 
-// DIVE-9864: one line to the owner when a bounce paused this agent's 5dive.app sending.
-async function tellOwnerPaused(what: 'agent' | 'server') {
-  const who = cfg!.name || AGENT
-  const line = what === 'server'
-    ? `Email: this server sends no mail for 30 days. Three mails bounced or were marked spam. ${who} can still receive mail.`
-    : `Email: a mail from ${who} (${cfg!.address}) bounced, so ${who} sends no mail for 24 hours. Receiving still works.`
+// One line to the owner when bounces paused this agent's (or the server's) 5dive.app sending. One bad address alone pauses nothing (DIVE-11546).
+async function tellOwnerPaused(what: 'agent' | 'server', bounced: number) {
+  const line = ownerPausedLine(what, cfg!.name || AGENT, cfg!.address, bounced)
   const p = Bun.spawn([FIVEDIVE, 'agent', 'send', 'owner', `--message=${line}`], { stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' })
   if ((await p.exited) !== 0) say(`could not tell the owner sending was paused: ${(await new Response(p.stderr).text()).trim().split('\n').pop()}`)
 }
@@ -450,7 +447,9 @@ function checkFiles(files: string[]): string[] {
 type Out = { to: string[]; cc: string[]; subject: string; text: string; files: string[]; chat?: string }
 
 async function sendNow(o: Out): Promise<string> {
-  if (capLeft(cfg!, state) <= 0) throw new Error(`the daily limit of mails is reached (${cfg!.daily_cap ?? 50}); it resets at midnight UTC. Tell your owner if more is needed.`)
+  // Read again for each mail: the limit can change while this runs (DIVE-11546).
+  const lim = loadConfig() ?? cfg!
+  if (capLeft(lim, state) <= 0) throw new Error(`the daily limit of mails is reached (${lim.daily_cap ?? 50}); it resets at midnight UTC. Tell your owner if more is needed.`)
   await assertReachable(cfg!.smtp.host)
   const t = o.chat ? state.threads[o.chat] : undefined
   const mid = `<${randomUUID()}@${cfg!.address.split('@')[1]}>`
@@ -667,9 +666,9 @@ async function takeMail(raw: Buffer, release = false) {
   if (fromAddr === `postmaster@${self.split('@')[1]}` && cfg!.mode === 'local' && headerValues(raw, 'x-openagent-bounce')[0] === '1') {
     logLine('in', fromAddr, 0, 0, 'bounce')
     tell(String(p.text ?? '').trim().slice(0, 2000), { chat_id: 'postmaster', message_id: randomUUID().slice(0, 8), user: 'mail server', user_id: fromAddr, sender_role: 'system', ts: new Date().toISOString() })
-    // DIVE-9864: a bounce on 5dive.app paused sending; the owner hears it too (only our own server writes this header).
+    // DIVE-9864: bounces on 5dive.app paused sending; the owner hears it too (only our own server writes this header).
     const paused = headerValues(raw, 'x-openagent-paused')[0]
-    if (paused === 'agent' || paused === 'server') void tellOwnerPaused(paused)
+    if (paused === 'agent' || paused === 'server') void tellOwnerPaused(paused, Number(headerValues(raw, 'x-openagent-bounced')[0]) || 0)
     saveState()
     return
   }

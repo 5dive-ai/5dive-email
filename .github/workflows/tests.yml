@@ -47,6 +47,8 @@ jobs:
         run: sudo env "PATH=$PATH" bash tests/cli.sh
       - name: the owner's settings and answers have a place of their own (DIVE-11276)
         run: bun test tests/dive11276.test.ts && sudo env "PATH=$PATH" bash tests/owner_record.sh
+      - name: 50 mails a day reaches 5dive.app agents, new and old (DIVE-11546)
+        run: sudo env "PATH=$PATH" bash tests/dive11546.sh
       - name: end to end (stand-in virus scanner, no spam filter)
         run: cd email && bun install --frozen-lockfile && bun e2e.ts
       - name: end to end, the owner's record in force (DIVE-11276)
