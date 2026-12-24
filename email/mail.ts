@@ -36,6 +36,8 @@ export type Config = {
   approve_inbound?: boolean
   /** Addresses (or "@domain") the owner allowed ahead of time: they mail and are mailed without asking. */
   allowed?: string[]
+  /** DIVE-11539: sites whose notices reach the agent at once, automatic ones too ("booking.com"). Never answered by email. */
+  notices?: string[]
   /** Domains the agent mails without asking (default: its own address's domain — colleagues). */
   free_domains?: string[]
   /** Mails a day, all recipients counted once per mail (default 50). */
@@ -262,6 +264,8 @@ export type State = {
   /** DIVE-8405: when the last "someone new wrote" card was filed, and when the owner last answered one. */
   door_carded_at?: string
   door_answered_at?: string
+  /** DIVE-11539: first mails from new people handed over through an open door, in the hour that began at `at`. */
+  open_door?: { at: string; n: number }
   /** The newest filtered.log time already told to the owner, and when they were last told. */
   filter_told_upto?: string
   filter_told_at?: string
@@ -285,6 +289,7 @@ export function readState(raw: any): State {
   if (raw.links && typeof raw.links === 'object') s.links = raw.links
   if (raw.sent && typeof raw.sent.day === 'string' && Number.isInteger(raw.sent.n)) s.sent = raw.sent
   for (const k of ['door_carded_at', 'door_answered_at', 'filter_told_upto', 'filter_told_at', 'signin_told_at'] as const) if (typeof raw[k] === 'string') s[k] = raw[k]
+  if (raw.open_door && typeof raw.open_door.at === 'string' && Number.isInteger(raw.open_door.n)) s.open_door = raw.open_door
   if (Array.isArray(raw.answers_seen)) s.answers_seen = raw.answers_seen.filter((x: unknown) => typeof x === 'string')
   if (typeof raw.uid_validity === 'string') s.uid_validity = raw.uid_validity
   if (Number.isInteger(raw.last_uid)) s.last_uid = raw.last_uid
@@ -372,6 +377,8 @@ export type HeldIn = {
   dropped?: boolean
   /** Its card waits for the hourly slot (doorSlotFree). */
   paced?: boolean
+  /** DIVE-11539: the door is open but this hour is full (openDoorSlot): no card, it goes in by itself. */
+  line?: boolean
 }
 export const MAX_HELD_IN = 200
 
@@ -492,7 +499,7 @@ export function parseAnswer(raw: unknown, file: string): Answer | null {
 //                            without one has the strictest settings.
 export const OWNER_DIR = '/var/lib/5dive/owner'
 export const OWNER_DONE = '.email-taken-over'
-export const OWNER_KEYS = ['approve_new', 'approve_inbound', 'allowed', 'daily_cap', 'free_domains', 'check_sender', 'trusted_authserv_id', 'exchange'] as const
+export const OWNER_KEYS = ['approve_new', 'approve_inbound', 'allowed', 'daily_cap', 'free_domains', 'check_sender', 'trusted_authserv_id', 'exchange', 'notices'] as const
 
 // The CLI lets the agent in as far as here when it makes the record, so a folder
 // that cannot be looked at is one nobody made.
@@ -834,6 +841,37 @@ export function doorSlotFree(s: State, now = Date.now(), every = DOOR_EVERY_MS):
   if (s.door_answered_at && s.door_answered_at >= s.door_carded_at) return true
   return now - Date.parse(s.door_carded_at) >= every
 }
+
+// ── DIVE-11539: an open door, for an agent whose job is mail from strangers ──
+// A hotel's guests are nearly all new senders, so a card per sender leaves them
+// unanswered all night. With the owner's door off (approve_inbound:false) they
+// reach the agent at once, still as outside text. Each mail costs the owner's AI
+// plan a turn, so only this many NEW people an hour go in; the rest wait their
+// turn here and go in by themselves. People the agent knows never wait.
+export const OPEN_DOOR_HOURLY = 30
+export function openDoorStranger(cfg: Config, s: State, addr: string, check?: SenderCheck): boolean {
+  return cfg.approve_inbound === false && inboundGate({ ...cfg, approve_inbound: true }, s, addr, check) === 'ask'
+}
+/** Take one place in this hour, or false when it is full. */
+export function openDoorSlot(s: State, now = Date.now(), max = OPEN_DOOR_HOURLY): boolean {
+  const from = Date.parse(s.open_door?.at ?? '')
+  if (!s.open_door || !Number.isFinite(from) || now - from >= 3600_000 || from > now) s.open_door = { at: new Date(now).toISOString(), n: 0 }
+  if (s.open_door.n >= max) return false
+  s.open_door.n++
+  return true
+}
+
+// Booking.com and Airbnb tell a hotel about a guest's message by email. Such a
+// notice may be marked automatic, which the channel otherwise drops, and an
+// answer by email goes to nobody (or bounces, which pauses the agent's mail).
+// The owner names the sites; only a CONFIRMED sender counts as one.
+/** The owner's named site this address belongs to, or null. */
+export function noticeSite(cfg: Config, addr: string): string | null {
+  const o = orgDomain(domainOf(addr))
+  const list = Array.isArray(cfg.notices) ? cfg.notices.map(x => String(x).trim().toLowerCase()) : []
+  return list.find(d => !expectDomainWhy(d) && orgDomain(d) === o) ?? null
+}
+export const noticeLine = (site: string) => `[A notice from ${site}. Open ${site} in the browser and answer there, in its own inbox. An email answer to this address goes to nobody.]`
 
 // ── DIVE-9864: <agent>@<name>.5dive.app, signed by 5dive ─────────────────────
 // On a 5dive.app address the box holds no signing key: it asks the 5dive API

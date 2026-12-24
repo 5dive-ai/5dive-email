@@ -470,6 +470,52 @@ try {
   await until(() => (heldFor(SITE) >= 2 && heldFor('noreply@outside.test') >= 1) || undefined)
   await sleep(1000)
   check('20e. window open, but unsigned from the site, or from another domain: both held, the agent sees neither', heldFor(SITE) === 2 && heldFor('noreply@outside.test') === 1 && !inbound.some(i => /111222|333444/.test(i.content)), readOr(join(state, 'messages.log')).split('\n').slice(-4).join(' | '))
+  // 22 (DIVE-11539): a hotel's desk. The door is open, booking.com is a named site, two new people an hour here.
+  {
+    const dState = join(dir, 'state-hotel'), box = join(dir, 'box-hotel'), HOTEL = 'desk@example.com'
+    mkdirSync(dState, { recursive: true }); for (const d of ['new', 'cur', 'tmp']) mkdirSync(join(box, d), { recursive: true })
+    writeFileSync(join(dState, 'config.json'), JSON.stringify({ address: HOTEL, name: 'Desk', mode: 'local', maildir: box, smtp: { host: '127.0.0.1', port: SUB, secure: false, user: HOTEL, pass: 'x' }, approve_inbound: false, notices: ['booking.test'] }))
+    const got: { content: string; meta: Record<string, string> }[] = []
+    const c2 = new Client({ name: 'e2e-hotel', version: '0' }, { capabilities: {} })
+    await c2.connect(new StdioClientTransport({ command: 'bun', args: [join(import.meta.dir, 'server.ts')], env: { ...process.env, EMAIL_STATE_DIR: dState, EMAIL_SUDO: fake, EMAIL_TRANSCRIBE: TRANSCRIBER, EMAIL_5DIVE: fake5, EMAIL_FILTER_TICK_MS: '1000', EMAIL_OPEN_DOOR_HOURLY: '2', EMAIL_OWNER_DIR: join(dir, 'no-owner'), HOME: home('desk') } as any, stderr: 'ignore' }))
+    await sleep(500)
+    c2.setNotificationHandler(z.object({ method: z.literal('notifications/claude/channel'), params: z.any() }), (x: any) => { got.push(x.params) })
+    await sleep(500)
+    const guest = (n: number, from: string, o: { auth?: string; head?: string } = {}) => { // tmp/ then a rename, as mailserver.ts drops it
+      writeFileSync(join(box, 'tmp', `${n}`),
+      `Authentication-Results: mail.example.com; ${o.auth ?? `dkim=pass header.d=${from.split('@')[1]}`}\r\nFrom: <${from}>\r\nTo: ${HOTEL}\r\nSubject: Night ${n}\r\nMessage-ID: <h${n}@x.test>\r\n${o.head ?? ''}\r\nIs breakfast included? (${n})\r\n`)
+      fsx.renameSync(join(box, 'tmp', `${n}`), join(box, 'new', `${2000 + n}.h.mail`))
+    }
+    const has = (n: number) => got.find(g => g.content.includes(`(${n})`))
+    const cards22 = () => (readOr(join(dir, 'knocks.log')).match(/--sender=\S*(guest|booking)\S*/g) ?? []).length
+    const log = () => readOr(join(dState, 'messages.log'))
+    const t0 = Date.now()
+    guest(1, 'one@guest1.test')
+    check('22a. open door: a new guest reaches the desk at once, as outside text, with no card for the owner', !!(await until(() => has(1))) && has(1)!.meta.sender_role === 'outside' && cards22() === 0, `${Date.now() - t0} ms ${JSON.stringify(got)}`)
+    guest(2, 'two@guest2.test'); await until(() => has(2))
+    guest(3, 'three@guest3.test'); await until(() => log().includes('this hour is full') || undefined)
+    guest(4, 'one@guest1.test'); await until(() => has(4))
+    check('22b. the hour is full: the third new person waits, no card; someone it knows still gets in', !!has(2) && !has(3) && !!has(4) && cards22() === 0, log())
+    guest(5, 'noreply@mail.booking.test', { head: 'Auto-Submitted: auto-generated\r\nPrecedence: bulk\r\n' })
+    const n5 = await until(() => has(5))
+    check('22c. a named site\'s automatic notice gets in, past the full hour, and says to answer on the site', n5?.meta.notice === 'booking.test' && n5.content.includes('Open booking.test in the browser'), JSON.stringify(n5))
+    guest(6, 'noreply@mail.booking.test', { auth: 'dkim=fail', head: 'Auto-Submitted: auto-generated\r\n' })
+    guest(7, 'news@other.test', { head: 'Precedence: bulk\r\n' })
+    guest(8, 'noreply@booking.test', { head: 'Auto-Submitted: auto-replied\r\n' })
+    await until(() => (log().match(/\tdropped\t/g) ?? []).length >= 3 || undefined)
+    check('22d. dropped as before: a faked notice, another site\'s bulk mail, an auto-reply', !has(6) && !has(7) && !has(8) && (log().match(/\tdropped\t/g) ?? []).length === 3, log())
+    const r22: any = await c2.callTool({ name: 'reply', arguments: { chat_id: n5?.meta.chat_id, text: 'Yes, it is.' } })
+    check('22e. an email answer to a notice is refused, with where to answer', !!r22.isError && String(r22.content?.[0]?.text).includes('answer in its own inbox'), JSON.stringify(r22))
+    const st22 = JSON.parse(readOr(join(dState, 'state.json')))
+    st22.open_door.at = new Date(Date.now() - 3700_000).toISOString()
+    await c2.close(); writeFileSync(join(dState, 'state.json'), JSON.stringify(st22))
+    const c3 = new Client({ name: 'e2e-hotel2', version: '0' }, { capabilities: {} })
+    await c3.connect(new StdioClientTransport({ command: 'bun', args: [join(import.meta.dir, 'server.ts')], env: { ...process.env, EMAIL_STATE_DIR: dState, EMAIL_SUDO: fake, EMAIL_TRANSCRIBE: TRANSCRIBER, EMAIL_5DIVE: fake5, EMAIL_FILTER_TICK_MS: '1000', EMAIL_OPEN_DOOR_HOURLY: '2', EMAIL_OWNER_DIR: join(dir, 'no-owner'), HOME: home('desk') } as any, stderr: 'ignore' }))
+    await sleep(500)
+    c3.setNotificationHandler(z.object({ method: z.literal('notifications/claude/channel'), params: z.any() }), (x: any) => { got.push(x.params) })
+    check('22f. the next hour: the one who waited goes in by itself', !!(await until(() => has(3), 12000)) && cards22() === 0, log())
+    await c3.close()
+  }
   // 21 (DIVE-11485): the button shows the site and goes to the company's other domain.
   const HI = at('welcome', 'signup.test')
   const button = (n: string, from: string, more = '') => ({

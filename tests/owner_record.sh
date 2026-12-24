@@ -117,6 +117,18 @@ loose zoe; pw zoe; run gate zoe off
 [[ $RC == 4 && ! -e "$W/owner/zoe" ]] && ok "R9f no record: there is no email to change settings on" || bad "R9f" "$RC $OUT"
 run disconnect max
 
+# DIVE-11539: a team file's settings, made at hire before the agent has an address.
+run gate max inbound off; r1=$RC; run notices max Booking.com airbnb.com; r2=$RC
+[[ $r1 == 0 && $r2 == 0 && ! -e "$CFG" && "$(own)" == '{"approve_inbound":false,"notices":["airbnb.com","booking.com"]}' ]] \
+  && ok "R11 before the address: the open door and the sites are in the owner's record" || bad "R11 ahead" "$r1 $r2 $OUT $(own)"
+pw max; run connect max --address=$A --provider=google; run notices max airbnb.com --remove
+[[ "$(jq -c '[.approve_inbound,.notices,.approve_new]' <<<"$(own)")" == '[false,["booking.com"],null]' && "$(st)" == '["on","off",'* ]] \
+  && ok "R12 the connect keeps them, and nothing else is loosened" || bad "R12 kept" "$(own) $(st)"
+seat gate max inbound off; r1=$RC; seat notices max evil.example; r2=$RC; run notices max gmail.com; r3=$RC; run gate ghost inbound off; r4=$RC
+run disconnect max; seat gate max inbound off; r5=$RC; seat notices max evil.example; r6=$RC
+[[ "$r1 $r2 $r3 $r4 $r5 $r6" == "10 10 3 4 10 10" && ! -e "$REC" && ! -e "$W/owner/ghost" ]] \
+  && ok "R13 never by the agent, before or after; no mailbox provider; no agent of that name" || bad "R13 refused" "$r1 $r2 $r3 $r4 $r5 $r6"
+
 # The check that R9 can fail: the takeover on every run, by the agent's own file.
 sed -e 's#^  \[\[ -e "$OWNER_DONE" \]\] .*#  :#' -e 's#^    rc=0; _owner_proof .*#    rc=0#' "$BIN" >"$W/plugin/bin/mutant2"
 loose max; BIN="$W/plugin/bin/mutant2" seat status max
