@@ -1,7 +1,7 @@
 {
   "name": "email",
   "description": "Email channel for Claude Code and Codex: each agent gets its own email address, in your firm's mailbox or on your server's own mail server. Mail arrives as a chat, the agent answers in the same thread, and a first mail to someone new waits for your tap.",
-  "version": "0.5.12",
+  "version": "0.5.13",
   "author": {
     "name": "5dive",
     "email": "support@5dive.com"
@@ -51,7 +51,8 @@
         "cards": {
           "send": "{agent} wants to email {sender}, who has never written to {agent}. The mail waits until you answer.",
           "receive": "{sender} emailed {agent} for the first time. {agent} has not seen it. Let it through?",
-          "receive_unconfirmed": "{sender} emailed {agent}, but the mail could not be confirmed as really from them: it may be faked. {agent} has not seen it. Let it through?"
+          "receive_unconfirmed": "{sender} emailed {agent}, but the mail could not be confirmed as really from them: it may be faked. {agent} has not seen it. Let it through?",
+          "link": "{agent} is signing up at {sender}. Open it? Allow opens this one link only."
         }
       }
     }
