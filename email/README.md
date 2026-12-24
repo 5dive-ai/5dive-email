@@ -97,6 +97,10 @@ The doors, on by default:
   The agent sees only its subject, its code and its links on that site, never
   its text. Anything else from a stranger is held as before; a public mailbox
   provider (gmail.com, outlook.com…) or a 5dive domain cannot be expected.
+  When the mail's button shows that site but goes to another one (adobe.com's
+  goes to adobe.io), the agent is told only the other site's name, and the owner
+  gets a card: Allow hands the agent that one link, No or no answer hands over
+  nothing. Any other phishing sign still sends the mail to the hold (DIVE-11485).
 - A first mail TO an address that never wrote to the agent waits for the
   owner's tap (Allow / No). Switch it off: `sudo 5dive email gate mike off`.
 - Neither asks about colleagues on the agent's own domain, or anyone on the

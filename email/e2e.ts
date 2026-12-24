@@ -32,6 +32,9 @@
 // DIVE-9887: 20. «expecting mail from <site>»: no window = held; expect_mail opens
 //      one; the site's DKIM-confirmed mail then reaches the agent as code + link
 //      only; unsigned or another domain stays held; once closed, held again.
+// DIVE-11485: 21. the site's button shows the site and goes to its other domain: the
+//      agent hears that host only, the owner's Allow hands over that one link, a No
+//      or no answer nothing; any other phishing sign still sends it to the door.
 // DIVE-8464 (a Codex seat): 18. the channel as the Codex dispatcher's adapter:
 //      mail to the spool, the outbox answer out in the same thread, the door holds.
 // DNS is a stand-in file (OAMAIL_DNS_FILE). The virus scanner and spam filter are
@@ -58,6 +61,7 @@ const SELF = 'mike@example.com'
 const BOB = at('bob', 'outside.test')
 const NEW = at('carol', 'outside.test')
 const NOPE = at('dave', 'outside.test')
+const DESK = at('desk', 'signup.test') // DIVE-11485: a site's address the owner let in before
 const EVE = at('eve', 'stranger.test')
 const FRANK = at('frank', 'stranger.test')
 const BOSS = 'boss@example.com', PAT = 'pat@example.com'
@@ -86,7 +90,7 @@ const answer = (a: string, st: string, id: number, sender: string, ans: 'allow' 
   mkdirSync(join(st, 'knocks'), { recursive: true })
   writeFileSync(join(st, 'knocks', `${id}.json`), j)
 }
-if (OWNED) for (const [a, allowed] of [['mike', [BOB, 'dana@outside.test']], ['ann', [BOB]]] as const) {
+if (OWNED) for (const [a, allowed] of [['mike', [BOB, 'dana@outside.test', DESK]], ['ann', [BOB]]] as const) {
   mkdirSync(join(ownerDir, a, 'answers', 'email'), { recursive: true })
   writeFileSync(join(ownerDir, a, 'email.json'), JSON.stringify({ settings: { approve_new: true, allowed }, known: [] }))
 }
@@ -186,7 +190,7 @@ writeFileSync(join(state, 'config.json'), JSON.stringify({
   smtp: { host: '127.0.0.1', port: SUB, secure: false, user: SELF, pass: 'pw-mike' },
   approve_new: !OWNED, approve_inbound: !OWNED, // with a record, these come from the record
   // free_domains defaults to example.com: colleagues are free
-  allowed: [BOB, 'dana@outside.test'],
+  allowed: [BOB, 'dana@outside.test', DESK],
 }))
 // 0: a mail that landed while the agent was down waits in new/ — it must reach
 // the agent once Claude connects, not be marked read before anyone listens.
@@ -466,6 +470,53 @@ try {
   await until(() => (heldFor(SITE) >= 2 && heldFor('noreply@outside.test') >= 1) || undefined)
   await sleep(1000)
   check('20e. window open, but unsigned from the site, or from another domain: both held, the agent sees neither', heldFor(SITE) === 2 && heldFor('noreply@outside.test') === 1 && !inbound.some(i => /111222|333444/.test(i.content)), readOr(join(state, 'messages.log')).split('\n').slice(-4).join(' | '))
+  // 21 (DIVE-11485): the button shows the site and goes to the company's other domain.
+  const HI = at('welcome', 'signup.test')
+  const button = (n: string, from: string, more = '') => ({
+    from: `Signup <${from}>`, to: SELF, subject: `Welcome ${n}`, messageId: `<b${n}@signup.test>`,
+    text: `Hello and welcome to Signup. Please confirm your address with the button in this mail so that we can finish your account.\n\nThe Signup team`,
+    html: `<p>Hello and welcome to Signup. Please confirm your address with the button in this mail so that we can finish your account.</p><p><a href="https://apo.signup-other.test/verify?t=SECRET${n}&amp;u=1">id.signup.test</a></p>${more}<p>The Signup team</p>`,
+  })
+  const cards = () => readOr(join(dir, 'knocks.log')).split('\n').filter(l => l.includes('--kind=link'))
+  const keyOf = (l = '') => l.match(/--sender=(\S+)/)?.[1] ?? ''
+  const leaked = (n: string) => inbound.some(i => JSON.stringify(i).includes(`SECRET${n}`))
+  await siteOut.sendMail(button('A', HI))
+  const m21 = await until(() => inbound.find(i => i.meta.subject === 'Welcome A'))
+  await until(() => cards().length === 1 || undefined)
+  const kA = await kn(), keyA = keyOf(cards()[0])
+  check('21a. the agent gets the mail as an expected one: the other site by name, never its address', !!m21 && m21.meta.expected === 'signup.test' && m21.content.includes('goes to another site: apo.signup-other.test') && !leaked('A') && heldFor(HI) === 0, JSON.stringify(m21))
+  check('21b. the owner gets one card naming the site and where the button goes', cards().length === 1 && cards()[0].includes('--name=signup.test. The button in its mail goes to apo.signup-other.test') && /^link-[0-9a-f]{8}@apo\.signup-other\.test$/.test(keyA) && !cards()[0].includes('SECRET'), cards().join(' | '))
+  await sleep(6500)
+  check('21c. no answer: nothing is handed over', !leaked('A'))
+  if (OWNED) {
+    oldPlace(state, kA, keyA)
+    await sleep(6500)
+    check('21c2. with a record, a yes the agent could have written itself hands over nothing', !leaked('A'))
+  }
+  answer('mike', state, kA, keyA, 'allow', 'link')
+  const y21 = await until(() => inbound.find(i => i.meta.sender_role === 'owner-answer' && i.content.includes('SECRETA')))
+  const st21 = JSON.parse(readOr(join(state, 'state.json')))
+  check('21d. the owner\'s yes hands over exactly that link, and lets no address in', !!y21 && y21.content.split('\n').filter(l => l.startsWith('Link: ')).join() === 'Link: https://apo.signup-other.test/verify?t=SECRETA&u=1' && ![...st21.approved, ...st21.known, ...st21.refused].some((x: string) => x === keyA || x === HI), JSON.stringify(y21))
+  await siteOut.sendMail(button('B', HI))
+  await until(() => cards().length === 2 || undefined)
+  answer('mike', state, await kn(), keyOf(cards()[1]), 'no', 'link')
+  const n21 = await until(() => inbound.find(i => i.meta.sender_role === 'owner-answer' && i.content.includes('said no to the link')))
+  await siteOut.sendMail(button('C', HI))
+  const m21c = await until(() => inbound.find(i => i.meta.subject === 'Welcome C'))
+  await sleep(1000)
+  check('21e. a No hands over nothing, and the next such mail does not ask again', !!n21 && !!m21c && m21c.content.includes('Your owner said no') && cards().length === 2 && !leaked('B') && !leaked('C'), JSON.stringify([n21, m21c]))
+  await siteOut.sendMail(button('D', HI, '<p><a href="http://192.0.2.7/x">more</a></p>'))
+  await until(() => heldFor(HI) >= 1 || undefined)
+  await sleep(1000)
+  check('21f. one more phishing sign (a bare address): the door, as before', heldFor(HI) === 1 && cards().length === 2 && !inbound.some(i => i.meta.subject === 'Welcome D'))
+  // The owner's No on signup-other.test holds for the day, so this one goes elsewhere.
+  const e21 = button('E', DESK)
+  await siteOut.sendMail({ ...e21, html: e21.html.replace('apo.signup-other.test', 'go.signup-third.test') })
+  const m21e = await until(() => inbound.find(i => i.meta.subject === 'Welcome E'))
+  await until(() => cards().length === 3 || undefined)
+  answer('mike', state, await kn(), keyOf(cards()[2]), 'allow', 'link')
+  const y21e = await until(() => inbound.find(i => i.meta.sender_role === 'owner-answer' && i.content.includes('SECRETE')))
+  check('21g. an address the owner let in before: the whole mail and its warning as before, plus the card, whose yes gives the link', !!m21e && !!m21e.meta.suspicious && m21e.content.includes('Please confirm your address') && m21e.content.includes('goes to another site: go.signup-third.test') && !!y21e, JSON.stringify([m21e, y21e]))
   // The window closes: its time passes (written back, as the clock would).
   const expectFile = join(state, 'expect.json')
   const ex = JSON.parse(readOr(expectFile))
@@ -475,6 +526,10 @@ try {
   await siteOut.sendMail(confirm('2'))
   await until(() => heldFor(SITE) >= 3 || undefined)
   await sleep(1000)
+  await siteOut.sendMail(button('F', HI))
+  await until(() => heldFor(HI) >= 2 || undefined)
+  await sleep(500)
+  check('21h. no window: the same button mail is held, no link card', heldFor(HI) === 2 && cards().length === 3)
   check('20f. the window closed: the same signed confirmation is held again; the earlier one did not make the sender known', heldFor(SITE) === 3 && inbound.length === seen20f, JSON.stringify(inbound.slice(seen20f)))
 
   // 19 (DIVE-9825): mail that cannot pass DMARC is refused AT SUBMISSION, so "sent" never shows.

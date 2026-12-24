@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   addWindow, openWindows, expectedWindow, expectedView, expectDomainWhy, findCodes, linksOn,
   senderCheck, inboundGate, emptyState, parseConfig, EXPECT_MAX_OPEN, type Config,
+  otherHostLink, openLinkAsk, linkAnswerText, linkCardName, phishingSigns, ownerState, knockFileArgs, DAY_MS,
 } from '../email/mail.ts'
 
 const T0 = Date.parse('2026-12-03T06:00:00Z')
@@ -122,5 +123,75 @@ describe('what the agent reads (arm 3: an injection yields only its code and lin
   test('links: at most 5, each the URL as parsed', () => {
     const many = Array.from({ length: 9 }, (_, i) => `https://example.org/p${i}`).join(' ')
     expect(linksOn('example.org', many, '').length).toBe(5)
+  })
+})
+
+// DIVE-11485 (customer report 4552): Adobe's welcome mail shows adobe.com and goes to
+// adobe.io. The agent hears the host, the owner says yes, and only that link is released.
+describe('a button that goes to the company\'s other domain', () => {
+  const w = { domain: 'adobe.com', opened: '', until: '' }
+  const URL_ = 'https://apo-prod.adobe.io/verify?t=SECRET&amp;u=9'
+  const btn = (href = URL_, shown = 'adobeid-na1.services.adobe.com') => `<p>Welcome</p><a class="b" href="${href}"><span>${shown}</span></a>`
+  const mail = (html: string, fromName = 'Adobe') => ({ from: 'message@adobe.com', fromName, html, ownDomain: 'box.example.com' })
+  const ask = (html = btn()) => { const s = emptyState(); const o = otherHostLink(mail(html), w)!; return { s, l: openLinkAsk(s, { domain: w.domain, ...o, chat: 'c1' }, 'abcd1234', T0)! } }
+
+  test('Adobe\'s mail: the host is found, with or without rspamd\'s plain PHISHING', () => {
+    expect(phishingSigns(mail(btn()))).toEqual(['a link shows adobeid-na1.services.adobe.com but goes to apo-prod.adobe.io'])
+    for (const f of [[], ['PHISHING']]) expect(otherHostLink(mail(btn()), w, f)).toEqual({ host: 'apo-prod.adobe.io', href: 'https://apo-prod.adobe.io/verify?t=SECRET&u=9' })
+  })
+  test('the agent reads the host, never the address', () => {
+    const { l } = ask()
+    const v = expectedView({ subject: 'Welcome', text: 'Confirm: https://apo-prod.adobe.io/verify?t=SECRET&u=9', html: btn() }, w, 'message@adobe.com', l)
+    expect(v).toContain('goes to another site: apo-prod.adobe.io')
+    expect(v).toContain('Your owner must say yes')
+    expect(v).not.toMatch(/SECRET|https?:|verify/)
+  })
+  test('the yes gives exactly that link; a no gives none', () => {
+    const { l } = ask()
+    expect(linkAnswerText({ ...l, answer: 'yes' }).match(/https?:\S+/g)).toEqual(['https://apo-prod.adobe.io/verify?t=SECRET&u=9'])
+    expect(linkAnswerText({ ...l, answer: 'no' })).not.toMatch(/SECRET|https?:/)
+  })
+  test('any other sign, or anything the card could not name exactly: the door', () => {
+    const bad: [string, string, string?][] = [
+      ['the name shows another address', btn(), 'ceo@adobe.org'],
+      ['a bare address too', btn() + '<a href="http://192.0.2.7/x">more</a>'],
+      ['a bare address after three such links', btn() + btn() + btn() + '<a href="http://192.0.2.7/x">more</a>'],
+      ['a look-alike of our own domain too', btn() + '<a href="https://examp1e.com/x">more</a>'],
+      ['a look-alike of the site', btn('https://id.ad0be.com/verify')],
+      ['look-alike letters', btn('https://xn--adobe-x0a.io/verify')],
+      ['another shown site', btn(URL_, 'paypal.com')],
+      ['the shown site only starts like it', btn(URL_, 'adobe.com.example.net')],
+      ['a second link that shows another site', btn() + btn(URL_, 'www.paypal.com')],
+      ['a login in the address', btn('https://adobe.com@apo-prod.adobe.io/v')],
+      ['a port', btn('https://apo-prod.adobe.io:8443/v')],
+      ['mostly links', btn() + '<a href="https://adobe.com/x">x</a>'.repeat(25)],
+    ]
+    for (const [why, html, name] of bad) expect([why, otherHostLink(mail(html, name), w)]).toEqual([why, null])
+    for (const f of ['DBL_PHISH', 'URIBL_BLACK', 'OMOGRAPH_URL']) expect(otherHostLink(mail(btn()), w, ['PHISHING', f])).toBeNull()
+    // The filter alone, with no such link in the mail: not this case.
+    expect(otherHostLink(mail('<a href="https://adobe.com/v">adobe.com</a>'), w, ['PHISHING'])).toBeNull()
+  })
+  test('one question per site and host: a newer mail takes the older link\'s place, a No holds for a day', () => {
+    const { s, l } = ask()
+    const o = { domain: w.domain, host: l.host, chat: 'c2' }
+    expect(openLinkAsk(s, { ...o, href: 'https://apo-prod.adobe.io/2' }, 'ffff0000', T0)).toBe(l)
+    expect([Object.keys(s.links), l.href]).toEqual([['link-abcd1234@apo-prod.adobe.io'], 'https://apo-prod.adobe.io/2'])
+    Object.assign(l, { answer: 'no', answered_at: new Date(T0).toISOString() })
+    expect(openLinkAsk(s, { ...o, href: 'https://apo-prod.adobe.io/3' }, 'ffff0001', T0 + DAY_MS - 1)!.answer).toBe('no')
+    expect(openLinkAsk(s, { ...o, href: 'https://apo-prod.adobe.io/3' }, 'ffff0002', T0 + DAY_MS)!.answer).toBeUndefined()
+  })
+  test('the card: the site and the host, never the address, and never a cut-off host', () => {
+    const { l } = ask()
+    const args = knockFileArgs(l.key, linkCardName(l.domain, l.host), 'link')!
+    expect(args).toContain('--name=adobe.com. The button in its mail goes to apo-prod.adobe.io')
+    expect(args.join(' ')).not.toContain('SECRET')
+    const long = `${'a'.repeat(50)}.adobe.io`
+    expect(linkCardName('adobe.com', long)).not.toContain('aaaa')
+    expect(knockFileArgs(`link-abcd1234@${long}`, linkCardName('adobe.com', long), 'link')!.join(' ')).toContain(long)
+  })
+  test('an answer about a link lets no address in and refuses none', () => {
+    const a = { id: '1', sender: 'link-abcd1234@apo-prod.adobe.io', past: false, unconfirmed: false, link: true }
+    const s = ownerState({ settings: {}, known: [] }, [{ ...a, answer: 'allow' }, { ...a, id: '2', answer: 'no' }], [])
+    expect([s.approved, s.refused]).toEqual([[], []])
   })
 })
