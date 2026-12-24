@@ -144,7 +144,7 @@ SS_LINE='LISTEN 0 100 0.0.0.0:25 0.0.0.0:* users:(("exim4",pid=1,fd=3))' run ser
 # its receiving check and fails there, with postfix and its settings untouched.
 echo 'inet_interfaces = loopback-only' >"$PF/main.cf"; cp "$PF/main.cf" "$W/main.local"
 SS_LINE="${SS_POSTFIX/0.0.0.0:25/127.0.0.1:25}" run server setup --5dive-app
-[[ $RC == 3 && "$OUT" != *"for its own mail only"* && "$OUT" == *"Installing"* && "$OUT" == *"takes no mail"* && -s "$W/etc/server.json" \
+[[ $RC == 3 && "$OUT" != *"for its own mail only"* && "$OUT" == *"Installing"* && "$OUT" == *"takes no mail"* && -s "$W/etc/server.json" && -e "$W/etc/.daily-cap-50" \
    && ! -e "$PDROP" && ! -e "$PF/transport_5dive" ]] && cmp -s "$PF/main.cf" "$W/main.local" && ! grep -q 'reload postfix' "$CTL_LOG" \
   && ok "S2 a postfix for this server's own mail only: no refusal, no behind-postfix wiring, postfix left as it was" || bad "S2 local postfix" "$RC $OUT $(ls "$W/systemd"; cat "$CTL_LOG")"
 rm -f "$PF/main.cf"

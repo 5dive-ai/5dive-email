@@ -326,6 +326,26 @@ _owner_migrate() {  # sets OWNER_ON; the one takeover of the agents' own files
   { [[ -d "$OWNER_DIR" ]] || install -d -m 711 "$OWNER_DIR"; } && (umask 022; : >"$OWNER_DONE") || warn "could not write $OWNER_DONE"
 }
 
+# DIVE-11546: on 5dive.app an agent's own count was 20 a day, 5dive's default AND
+# its ceiling there, so a stored 20 is nobody's choice. It becomes 50 ONCE PER BOX,
+# at the update: a 20 the owner sets after that stays, and so does any lower number.
+# The mark is written first: a run cut short may leave a 20, never undo an owner's.
+SIGNED_CAP=50   # the API's CAP_AGENT
+CAP_RAISED="$MAIL_ETC/.daily-cap-50"
+_cap_raise() {
+  local conf="$MAIL_ETC/server.json" ag c
+  [[ $EUID -eq 0 && -r "$conf" && ! -e "$CAP_RAISED" ]] || return 0
+  # The owner's records are not all made yet: raise when they are.
+  (( OWNER_ON )) && [[ ! -e "$OWNER_DONE" ]] && return 0
+  : >"$CAP_RAISED" || { warn "could not write $CAP_RAISED"; return 0; }
+  # Root's own list says who is on this box's 5dive.app mail, not the agent's file alone.
+  for ag in $(jq -r 'if .signer then .agents // {} | keys[] else empty end' "$conf" 2>/dev/null); do
+    c=$(_cfg "$ag"); _name_ok "$ag" && [[ -f "$c" && ! -L "$c" ]] || continue
+    jq -e '.signed_by_5dive == true and .daily_cap == 20' <<<"$(_eff "$ag")" >/dev/null 2>&1 || continue
+    (_cfg_set "$ag" '.daily_cap = $n' --argjson n "$SIGNED_CAP") || warn "$ag still sends at most 20 mails a day. To raise it: sudo 5dive email cap $ag $SIGNED_CAP"
+  done
+}
+
 _install_cfg() {  # <agent> <json>
   local agent="$1" user dir tmp
   user=$(_agent_user "$agent"); dir=$(_state_dir "$agent")
@@ -859,8 +879,8 @@ _connect_self() {  # <agent> <name> <info>
     '.agents[$a] = {maildir:$m, uid:$u, gid:$g, pass_sha256:$h}' "$conf" >"$tmp" && install -m 600 "$tmp" "$conf"
   rm -f "$tmp"
   local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, notices} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
-  # DIVE-9864: on 5dive.app the agent's own count starts at 5dive's cap (20), never above it.
-  jq -e '.signer' "$conf" >/dev/null 2>&1 && keep=$(jq -c '.daily_cap = ([(.daily_cap // 20), 20] | min) | .approve_new = true | .signed_by_5dive = true' <<<"$keep")
+  # DIVE-9864: on 5dive.app the agent's own count starts at 5dive's cap (50), never above it.
+  jq -e '.signer' "$conf" >/dev/null 2>&1 && keep=$(jq -c --argjson n "$SIGNED_CAP" '.daily_cap = ([(.daily_cap // $n), $n] | min) | .approve_new = true | .signed_by_5dive = true' <<<"$keep")
   _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg m "$box" --arg pw "$pass" --argjson keep "$keep" '
     {address:$a, name:$n, mode:"local", maildir:$m,
      smtp:{host:"127.0.0.1", port:587, secure:false, user:$a, pass:$pw}} + $keep')"
@@ -962,7 +982,7 @@ email_disconnect() {
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
   local info chans next; info=$(_agent_json "$agent") || fail "$E_NOT_FOUND" "no agent named '$agent'"
   # A lower limit the owner set stays until the owner says otherwise.
-  if jq -e '(.daily_cap | type) == "number" and .daily_cap < (if .signed_by_5dive == true then 20 else 50 end)' <<<"$(_eff "$agent")" >/dev/null 2>&1; then
+  if jq -e '(.daily_cap | type) == "number" and .daily_cap < 50' <<<"$(_eff "$agent")" >/dev/null 2>&1; then
     _owner_only "$agent" "disconnect an address with its own daily limit"
   fi
   chans=$(jq -r '.channels // "none"' <<<"$info")
@@ -1709,6 +1729,7 @@ _server_setup() {
   install -d -m 711 "$MAIL_SPOOL"
   install -d -m 700 "$MAIL_SPOOL/queue"
   _install_filters
+  [[ -e "$MAIL_ETC/server.json" ]] || : >"$CAP_RAISED"   # a new mail server: no old 20 to raise (_cap_raise)
   local key="$MAIL_ETC/dkim.key" sel="oa1"
   if (( ! app )) && [[ ! -s "$key" ]]; then
     step "Making the DKIM signing key"
@@ -1927,6 +1948,7 @@ _email_main() {
   [[ "${1:-}" == agent ]] && shift
   _server_refresh
   _owner_migrate
+  _cap_raise
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift
   case "$sub" in
     connect) email_connect "$@" ;;

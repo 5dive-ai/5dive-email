@@ -447,7 +447,9 @@ function checkFiles(files: string[]): string[] {
 type Out = { to: string[]; cc: string[]; subject: string; text: string; files: string[]; chat?: string }
 
 async function sendNow(o: Out): Promise<string> {
-  if (capLeft(cfg!, state) <= 0) throw new Error(`the daily limit of mails is reached (${cfg!.daily_cap ?? 50}); it resets at midnight UTC. Tell your owner if more is needed.`)
+  // Read again for each mail: the limit can change while this runs (DIVE-11546).
+  const lim = loadConfig() ?? cfg!
+  if (capLeft(lim, state) <= 0) throw new Error(`the daily limit of mails is reached (${lim.daily_cap ?? 50}); it resets at midnight UTC. Tell your owner if more is needed.`)
   await assertReachable(cfg!.smtp.host)
   const t = o.chat ? state.threads[o.chat] : undefined
   const mid = `<${randomUUID()}@${cfg!.address.split('@')[1]}>`
