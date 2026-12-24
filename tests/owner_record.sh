@@ -27,11 +27,13 @@ STUB
 chmod +x "$W/5dive"
 export STUB_NEW="$W/new" EMAIL_5DIVE_BIN="$W/5dive" EMAIL_CONNECTORS_DIR="$W/conn" AGENT_HOME_ROOT="$W/home" EMAIL_AGENT_USER="$ME"
 export EMAIL_MAIL_ETC="$W/etc" EMAIL_MAIL_SPOOL="$W/spool" EMAIL_MAIL_OPT="$W/opt" FIVE_LOCAL_ONLY_FILE="$W/local-only" EMAIL_OWNER_DIR="$W/owner"
-# The caller's account comes from a passwd file the test writes; the constant has no env override.
-echo 'agent-max:x:4242:4242::/home/agent-max:/bin/bash' >"$W/passwd"
+# The caller's account and cgroup come from files the test writes; the constants have no env override.
+printf 'agent-max:x:4242:4242::/home/agent-max:/bin/bash\nclaude:x:4243:4243::/home/claude:/bin/bash\n' >"$W/passwd"
+cg() { printf '0::%s\n' "$1" >"$W/cgroup"; }; cg '/system.slice/system-5dive\x2dagent.slice/5dive-agent@max.service'
 mkdir -p "$W/plugin/bin"; cp "$ROOT"/email/*.ts "$W/plugin/" 2>/dev/null
-sed "s#PASSWD_FILE=/etc/passwd#PASSWD_FILE=$W/passwd#" "$ROOT/email/bin/email" >"$W/plugin/bin/email"
+sed "s#^CGROUP_FILE=/proc/self/cgroup PASSWD_FILE=/etc/passwd #CGROUP_FILE=$W/cgroup PASSWD_FILE=$W/passwd #" "$ROOT/email/bin/email" >"$W/plugin/bin/email"
 BIN="$W/plugin/bin/email"
+grep -q "^CGROUP_FILE=$W/cgroup PASSWD_FILE=$W/passwd " "$BIN" || bad "R0 the harness copy did not take its files"
 DIR="$W/home/agent-max/.claude/channels/email"; CFG="$DIR/config.json"; REC="$W/owner/max/email.json"
 run()  { OUT=$(bash "$BIN" "$@" 2>&1); RC=$?; }
 seat() { OUT=$(SUDO_UID=4242 bash "$BIN" "$@" 2>&1); RC=$?; }
@@ -116,6 +118,32 @@ arm "R9e after the owner's disconnect, then its own connect: the same" max seat
 loose zoe; pw zoe; run gate zoe off
 [[ $RC == 4 && ! -e "$W/owner/zoe" ]] && ok "R9f no record: there is no email to change settings on" || bad "R9f" "$RC $OUT"
 run disconnect max
+
+# DIVE-11539: a team file's settings, made at hire before the agent has an address.
+run gate max inbound off; r1=$RC; run notices max Booking.com airbnb.com; r2=$RC
+[[ $r1 == 0 && $r2 == 0 && ! -e "$CFG" && "$(own)" == '{"approve_inbound":false,"notices":["airbnb.com","booking.com"]}' ]] \
+  && ok "R11 before the address: the open door and the sites are in the owner's record" || bad "R11 ahead" "$r1 $r2 $OUT $(own)"
+pw max; run connect max --address=$A --provider=google; run notices max airbnb.com --remove
+[[ "$(jq -c '[.approve_inbound,.notices,.approve_new]' <<<"$(own)")" == '[false,["booking.com"],null]' && "$(st)" == '["on","off",'* ]] \
+  && ok "R12 the connect keeps them, and nothing else is loosened" || bad "R12 kept" "$(own) $(st)"
+seat gate max inbound off; r1=$RC; seat notices max evil.example; r2=$RC; run notices max gmail.com; r3=$RC; run gate ghost inbound off; r4=$RC
+run disconnect max; seat gate max inbound off; r5=$RC; seat notices max evil.example; r6=$RC
+[[ "$r1 $r2 $r3 $r4 $r5 $r6" == "10 10 3 4 10 10" && ! -e "$REC" && ! -e "$W/owner/ghost" ]] \
+  && ok "R13 never by the agent, before or after; no mailbox provider; no agent of that name" || bad "R13 refused" "$r1 $r2 $r3 $r4 $r5 $r6"
+
+# A team hired from the app is set up in a unit of its own, as claude (the CLI's _team_import_unit).
+hire() { OUT=$(SUDO_UID="$1" bash "$BIN" gate max inbound off 2>&1); r1=$?; OUT+=$(SUDO_UID="$1" bash "$BIN" notices max booking.com airbnb.com 2>&1); r2=$?; }
+cg /system.slice/5dive-owner-team-import-accommodation.service; hire 4243
+[[ "$r1 $r2" == "0 0" && ! -e "$CFG" && "$(own)" == '{"approve_inbound":false,"notices":["airbnb.com","booking.com"]}' ]] \
+  && ok "R14 the owner's hire from the app: the open door and the sites are in the owner's record" || bad "R14 owner's import" "$r1 $r2 $OUT $(own 2>&1)"
+rm -f "$REC"; BAD=""
+hire 4242; [[ "$r1 $r2" == "10 10" && ! -e "$REC" ]] || BAD+="an agent in the owner's unit: $r1 $r2 $OUT"$'\n'
+for c in 5dive-team-import-x.service 5dive-team-import-5dive-owner-team-import-x.service 5dive-owner-team-import-.service x5dive-owner-team-import-x.service \
+         5dive-owner-team-import-x.service/sub 5dive-owner-team-import-x.scope system-x.slice/5dive-owner-team-import-x.service ../user.slice/5dive-owner-team-import-x.service; do
+  cg "/system.slice/$c"; hire 4243; [[ "$r1 $r2" == "10 10" && ! -e "$REC" ]] || BAD+="$c: $r1 $r2 $OUT"$'\n'
+done
+[[ -z "$BAD" ]] && ok "R15 not an agent in that unit, not an agent's own import, not a look-alike name" || bad "R15 refused" "$BAD"
+rm -f "$REC"
 
 # The check that R9 can fail: the takeover on every run, by the agent's own file.
 sed -e 's#^  \[\[ -e "$OWNER_DONE" \]\] .*#  :#' -e 's#^    rc=0; _owner_proof .*#    rc=0#' "$BIN" >"$W/plugin/bin/mutant2"

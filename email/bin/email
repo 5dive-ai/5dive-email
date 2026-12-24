@@ -47,6 +47,13 @@
 #                             server files spam away and drops mail with a virus.
 #                             All on by default.
 #   allow <agent> <address|@domain>...   [--remove]   the owner's list: mail both ways without asking
+#                             inbound may be set before the agent has an address: it
+#                             counts from its first mail (DIVE-11539, a team file's
+#                             email_inbound: open). With it off, 30 new people an hour
+#                             reach the agent; the rest wait their turn, no cards.
+#   notices <agent> <site>... [--remove]   (DIVE-11539) mail from these sites reaches the
+#                             agent at once, automatic notices too, sender confirmed. It
+#                             answers on the site, never by email.
 #   cap <agent> <n>           mails a day (default 50)
 #   expect <agent> <domain> [--minutes=30]   (DIVE-9887) before a sign-up: a mail
 #                             from that site (or a subdomain), sender confirmed, skips
@@ -199,11 +206,16 @@ _box_api_key() {
 # an agent-* caller is that agent; `claude` is the main agent unless the call came
 # from the app (shelld), a login session or the office panel, which run as claude
 # too and are told apart by their cgroup; anyone else is the owner's side.
+# DIVE-11539: a team hired from the app is set up in a unit of its own, where shelld
+# is out of sight. The CLI reads who asked before the hand-over and names the unit by
+# it (_team_import_unit, DIVE-11457): 5dive-owner-team-import-* is the owner's,
+# 5dive-team-import-* an agent's. Same proof as the CLI's _create_caller_is_agent.
 CGROUP_FILE=/proc/self/cgroup PASSWD_FILE=/etc/passwd   # no env override, on purpose
 _owner_surface() {
   local cg; cg=$(awk '/^[0-9]+:name=systemd:/ { v1 = $0 } /^0::/ { v2 = $0 } END { l = v1 ? v1 : v2; sub(/^[^:]*:[^:]*:/, "", l); print l }' "$CGROUP_FILE" 2>/dev/null) || return 1
   [[ "$cg" == /system.slice/shelld.service ]] && return 0
   [[ "$cg" =~ ^/user\.slice/user-[0-9]+\.slice/session-[^/]+\.scope$ ]] && return 0
+  [[ "$cg" =~ ^/system\.slice/5dive-owner-team-import-[a-z0-9-]+\.service$ ]] && return 0
   [[ "$cg" =~ ^/system\.slice/system-5dive\\x2dlocal\\x2dpanel\.slice/5dive-local-panel@[^/]+\.service$ ]]
 }
 _caller_seat() {  # the agent behind this sudo, empty when it is the owner
@@ -251,7 +263,7 @@ _seat_dirs() {  # <agent> <user>: ~/.claude/channels/email, each dir the seat's
 # The agents' own files are taken over ONCE PER BOX, at the update, for agents
 # root itself knows to be connected; OWNER_DONE says it happened. From then on an
 # agent with no record has the default settings, whatever its own files say.
-OWNER_KEYS='["approve_new","approve_inbound","allowed","daily_cap","free_domains","check_sender","trusted_authserv_id","exchange"]'
+OWNER_KEYS='["approve_new","approve_inbound","allowed","daily_cap","free_domains","check_sender","trusted_authserv_id","exchange","notices"]'
 OWNER_DONE="$OWNER_DIR/.email-taken-over"   # mail.ts OWNER_DONE
 OWNER_ON=0   # 1 = this box keeps the owner's record (_owner_migrate)
 _owner_file() { printf '%s/%s/email.json' "$OWNER_DIR" "$1"; }
@@ -518,7 +530,7 @@ email_connect() {
   fi
 
   step "Writing $agent's email settings ($address)"
-  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
+  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, notices} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
   [[ -n "$asid" ]] && keep=$(jq -c --arg v "$asid" '.trusted_authserv_id = $v' <<<"$keep")
   [[ -n "$exch" ]] && keep=$(jq -c '.exchange = true' <<<"$keep")
   _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg ih "$ih" --argjson ip "$ip" --argjson is "$is" \
@@ -783,7 +795,7 @@ _connect_microsoft() {  # <agent> <name> <info> <address> <login> <tenant> <clie
   fi
 
   step "Writing $agent's email settings ($address, Microsoft sign-in)"
-  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, files} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
+  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, notices, files} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
   [[ -n "$files_mode" ]] && keep=$(jq -c --arg f "$files_mode" '.files = $f' <<<"$keep")
   _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg ih "$ih" --argjson ip "$ip" --argjson is "$is" \
       --arg sh "$sh" --argjson sp "$sp" --argjson ss "$ss" --arg u "$login" --arg t "$tenant" --arg c "$client" \
@@ -846,7 +858,7 @@ _connect_self() {  # <agent> <name> <info>
   jq --arg a "$agent" --arg m "$box" --argjson u "$uid" --argjson g "$gid" --arg h "$hash" \
     '.agents[$a] = {maildir:$m, uid:$u, gid:$g, pass_sha256:$h}' "$conf" >"$tmp" && install -m 600 "$tmp" "$conf"
   rm -f "$tmp"
-  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
+  local keep; keep=$(jq -c '{approve_new, approve_inbound, allowed, daily_cap, free_domains, check_sender, trusted_authserv_id, exchange, notices} | with_entries(select(.value != null))' <<<"$(_eff "$agent")" 2>/dev/null || echo '{}')
   # DIVE-9864: on 5dive.app the agent's own count starts at 5dive's cap (20), never above it.
   jq -e '.signer' "$conf" >/dev/null 2>&1 && keep=$(jq -c '.daily_cap = ([(.daily_cap // 20), 20] | min) | .approve_new = true | .signed_by_5dive = true' <<<"$keep")
   _install_owned "$agent" "$(jq -n --arg a "$address" --arg n "$name" --arg m "$box" --arg pw "$pass" --argjson keep "$keep" '
@@ -870,11 +882,11 @@ email_status() {
   local agent="${1:-}"
   [[ -n "$agent" ]] || fail "$E_USAGE" "usage: 5dive email status <agent>"
   _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
-  local dir cfg connected=false address="" mode="" signin="" gate=on door=on sender=on spam=on virus=on server="" cap=50 chans last="" held=0 held_in=0 sent=0 allowed='[]'
+  local eff='{}' dir cfg connected=false address="" mode="" signin="" gate=on door=on sender=on spam=on virus=on server="" cap=50 chans last="" held=0 held_in=0 sent=0 allowed='[]'
   dir=$(_state_dir "$agent"); cfg="$dir/config.json"
   if [[ -r "$cfg" ]] && jq -e '.address and .mode and .smtp' "$cfg" >/dev/null 2>&1; then
     connected=true
-    local eff; eff=$(_eff "$agent")
+    eff=$(_eff "$agent")
     address=$(jq -r .address "$cfg"); mode=$(jq -r .mode "$cfg")
     signin=$(jq -r 'if .oauth then "microsoft" elif .mode == "imap" then "password" else "" end' "$cfg")
     [[ "$(jq -r '.approve_new' <<<"$eff")" == false ]] && gate=off
@@ -923,7 +935,8 @@ email_status() {
   echo "address:    $address ($([[ "$mode" == local ]] && echo "this box's own mail server" || { [[ "$signin" == microsoft ]] && { [[ -n "$FIVEDIVE_MS_APP" && "$(jq -r '.oauth.client_id // empty' "$cfg")" == "$FIVEDIVE_MS_APP" ]] && echo "a Microsoft mailbox, signed in through 5dive's Microsoft app" || echo "the firm's Microsoft 365 mailbox, signed in through the firm's own app"; } || echo "the firm's mailbox"; }))"
   echo "channel on: $([[ ",$chans," == *",email,"* ]] && echo yes || echo "no (channels=$chans)")"
   echo "writing to: $([[ "$gate" == on ]] && echo "a first mail to a new outside address waits for your tap" || echo "mails anyone (gate off)")"
-  echo "mail from:  $([[ "$door" == on ]] && echo "a first mail from someone unknown waits for your tap, unseen by $agent" || echo "anyone reaches $agent (inbound gate off)")"
+  echo "mail from:  $([[ "$door" == on ]] && echo "a first mail from someone unknown waits for your tap, unseen by $agent" || echo "anyone reaches $agent (inbound gate off), at most 30 new people an hour")"
+  jq -e '(.notices // []) | length > 0' <<<"$eff" >/dev/null 2>&1 && echo "notices:    $(jq -r '.notices | join(", ")' <<<"$eff"): in at once, answered on the site"
   echo "sender:     $([[ "$sender" == on ]] && echo "checked: a faked From (no SPF/DKIM/DMARC proof) waits for your tap like a stranger's" || echo "not checked: the From line is believed (sender check off)")"
   if [[ "$sender" == on && "$server" == unknown ]]; then
     echo "            this mail server is not known to confirm senders, so EVERY mail waits for your tap (name its check: connect --trusted-authserv-id=, or: sudo 5dive email gate $agent sender off)"
@@ -983,6 +996,20 @@ _cfg_set() {  # <agent> <jq filter> [jq args...] — rewrite the agent's config,
   install -o "$(stat -c %u "$cfg")" -g "$(stat -c %g "$cfg")" -m 600 "$tmp" "$cfg"; rm -f "$tmp"
 }
 
+# DIVE-11539: a setting the owner's side makes before the agent has an address (a
+# team file's, at hire). It goes in the owner's record only, and the connect that
+# comes later keeps it (_eff). Never from the agent's own files.
+_owner_ahead() {  # <agent> <jq filter> [jq args...]
+  local agent="$1" f="$2" cur='{}' known='[]' rec; shift 2
+  _agent_json "$agent" >/dev/null || fail "$E_NOT_FOUND" "no agent named '$agent'"
+  (( OWNER_ON )) || fail "$E_NOT_FOUND" "$agent has no email yet"
+  rec=$(_owner_file "$agent")
+  [[ -e "$rec" ]] && { cur=$(jq -c '.settings // {}' "$rec"); known=$(jq -c '.known // []' "$rec"); }
+  cur=$(jq -c "$@" "$f" <<<"$cur") && [[ -n "$cur" ]] || fail "$E_VALIDATION" "could not change $rec"
+  _owner_make "$agent" "$cur" "$known" || fail "$E_VALIDATION" "could not write $rec"
+}
+_no_email_yet() { [[ ! -r "$(_cfg "$1")" ]]; }
+
 email_gate() {
   local agent="${1:-}" which=send v
   [[ $# -gt 0 ]] && shift
@@ -1004,8 +1031,12 @@ email_gate() {
   else
     local key=approve_new
     case "$which" in inbound) key=approve_inbound ;; sender) key=check_sender ;; esac
-    _cfg_set "$agent" '.[$k] = $on' --arg k "$key" --argjson on "$on"
-    "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
+    if [[ "$which" == inbound ]] && _no_email_yet "$agent"; then
+      _owner_ahead "$agent" '.[$k] = $on' --arg k "$key" --argjson on "$on"
+    else
+      _cfg_set "$agent" '.[$k] = $on' --arg k "$key" --argjson on "$on"
+      "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
+    fi
   fi
   email_audit gate "$agent" "$which" "$v"
   case "$which $v" in
@@ -1018,7 +1049,7 @@ email_gate() {
     "send on")     echo "$agent asks you before a first mail to a new outside address." ;;
     "send off")    echo "$agent now mails anyone without asking (the daily limit still holds)." ;;
     "inbound on")  echo "A first mail from someone unknown now waits for your Allow before $agent sees it." ;;
-    "inbound off") echo "Anyone's mail now reaches $agent (a No you gave before still holds). Mail is still treated as outside text." ;;
+    "inbound off") echo "Mail from new people now reaches $agent without your tap (a No you gave before still holds). A sender that could not be confirmed still waits for you. Mail is still treated as outside text." ;;
   esac
 }
 
@@ -1045,6 +1076,32 @@ email_allow() {
   "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
   if (( rm )); then email_audit allow "$agent" "${list[@]}" --remove; else email_audit allow "$agent" "${list[@]}"; fi
   if (( rm )); then echo "Off $agent's list: ${list[*]}"; else echo "$agent now mails and hears from ${list[*]} without asking you."; fi
+}
+
+email_notices() {
+  local agent="${1:-}" rm=0 a list=()
+  [[ $# -gt 0 ]] && shift
+  for a in "$@"; do
+    case "$a" in
+      --remove) rm=1 ;;
+      *) a="${a,,}"; _domain_ok "$a" || fail "$E_VALIDATION" "not a site's domain: $a (like booking.com)"
+         ! _mailbox_provider "$a" || fail "$E_VALIDATION" "$a is a public mailbox provider: anyone can mail from it"
+         list+=("$a") ;;
+    esac
+  done
+  [[ -n "$agent" && ${#list[@]} -gt 0 ]] || fail "$E_USAGE" "usage: sudo 5dive email notices <agent> <site>... [--remove]"
+  [[ $EUID -eq 0 ]] || fail "$E_PERMISSION" "run it as root: sudo 5dive email notices $agent …"
+  (( rm )) || _owner_only "$agent" "let a site's notices in"
+  _name_ok "$agent" || fail "$E_VALIDATION" "not an agent name: $agent"
+  local j f; j=$(printf '%s\n' "${list[@]}" | jq -R . | jq -sc .)
+  if (( rm )); then f='.notices = ((.notices // []) - $l)'; else f='.notices = ((.notices // []) + $l | unique)'; fi
+  if _no_email_yet "$agent"; then _owner_ahead "$agent" "$f" --argjson l "$j"
+  else
+    _cfg_set "$agent" "$f" --argjson l "$j"
+    "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
+  fi
+  if (( rm )); then email_audit notices "$agent" "${list[@]}" --remove; echo "Notices from ${list[*]} are treated like any mail again."
+  else email_audit notices "$agent" "${list[@]}"; echo "Notices from ${list[*]} reach $agent at once. $agent answers on the site, not by email."; fi
 }
 
 email_cap() {
@@ -1878,6 +1935,7 @@ _email_main() {
     gate) email_gate "$@" ;;
     allow) email_allow "$@" ;;
     cap) email_cap "$@" ;;
+    notices) email_notices "$@" ;;
     expect) email_expect "$@" ;;
     files) email_files "$@" ;;
     server) email_server "$@" ;;
@@ -1904,6 +1962,8 @@ _email_main() {
                                  spam / virus: this server's own mail filters (on by default)
   sudo 5dive email allow <agent> <address|@domain>... [--remove]
                                  mail both ways without asking
+  sudo 5dive email notices <agent> <site>... [--remove]
+                                 a site's notices (booking.com) reach the agent at once
   sudo 5dive email cap <agent> <n>       mails a day (default 50)
   5dive email expect <agent> <domain> [--minutes=30]
                                  before a sign-up: that site's confirmation mail skips the
@@ -1918,7 +1978,7 @@ _email_main() {
 USAGE
       [[ -n "$sub" ]] && return 0
       return "$E_USAGE" ;;
-    *) fail "$E_USAGE" "unknown email command: $sub (connect|status|disconnect|gate|allow|cap|expect|files|server)" ;;
+    *) fail "$E_USAGE" "unknown email command: $sub (connect|status|disconnect|gate|allow|notices|cap|expect|files|server)" ;;
   esac
 }
 

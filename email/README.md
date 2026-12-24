@@ -89,6 +89,15 @@ The doors, on by default:
 - A first mail FROM someone unknown is held on the server. The agent does not
   see it until the owner taps Allow; No deletes it, and that sender's later mail
   is dropped too. Switch it off per agent: `sudo 5dive email gate mike inbound off`.
+  For an agent whose job is mail from strangers (a hotel's guests). Every check
+  above still runs, a sender that could not be confirmed still waits for the
+  owner's tap, and the mail is still outside text. At most 30 new people an
+  hour reach the agent; more wait their turn and go in by themselves. It can be
+  set before the agent has an address (DIVE-11539).
+- Notices from a site (DIVE-11539): `sudo 5dive email notices mike booking.com`.
+  Mail from that site, sender confirmed, reaches the agent at once, also when it
+  is marked automatic. The agent answers on the site; an email answer to it is
+  refused here, because nobody reads it.
 - Signing up on a site (DIVE-9887): the agent first opens a short window,
   `5dive email expect mike github.com` (30 minutes, `--minutes=` up to 120; the
   agent may run it itself, or use its expect_mail tool). A mail from that site
