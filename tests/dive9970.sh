@@ -16,7 +16,7 @@ trap '(( ${#PIDS[@]} )) && kill "${PIDS[@]}" 2>/dev/null; rm -rf "$W"' EXIT
 PASS=0 FAIL=0
 ok()  { PASS=$((PASS + 1)); echo "  ok   $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "  FAIL $1"; [[ -n "${2:-}" ]] && sed 's/^/       /' <<<"$2"; }
-ME="${SUDO_USER:-root}"
+ME="${SUDO_USER:-root}"; unset SUDO_UID SUDO_GID SUDO_USER  # the arms run as the owner, whoever starts them
 D=great-flint.5dive.app
 PF="$W/postfix"
 
@@ -53,7 +53,18 @@ case "$3" in
 esac
 STUB
 printf '#!/usr/bin/env bash\necho "postmap $*" >>"$PF_LOG"\nf="${1#hash:}"; touch "$f.db"\n' >"$W/postmap"
-printf '#!/usr/bin/env bash\necho "$*" >>"$CTL_LOG"\nexit 0\n' >"$W/systemctl"
+# systemctl: agents run, except the ones named in STUB_OFF (stopped) and STUB_FAILED.
+cat >"$W/systemctl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$CTL_LOG"
+if [[ "$1 $2" == "is-active 5dive-agent@"* ]]; then
+  a="${2#5dive-agent@}"; a="${a%.service}"
+  [[ " ${STUB_OFF:-} " == *" $a "* ]] && { echo inactive; exit 3; }
+  [[ " ${STUB_FAILED:-} " == *" $a "* ]] && { echo failed; exit 3; }
+  echo active
+fi
+exit 0
+STUB
 printf '#!/usr/bin/env bash\n[[ -n "${SS_LINE:-}" ]] && echo "$SS_LINE"\nexit 0\n' >"$W/ss"
 printf '#!/usr/bin/env bash\nexit 1\n' >"$W/ufw"
 printf '#!/usr/bin/env bash\necho "$*" >>"%s"\nprintf "%%s" "$CURL_ANSWER"\n' "$W/curl.log" >"$W/curl"
@@ -175,6 +186,27 @@ run connect max --self-hosted
   && ok "N3 connect again: still one block" || bad "N3 one block" "$RC $OUT $(cat "$CLA")"
 grep -qx "restart max saw its address" "$STUB_LOG" \
   && ok "N4 the block is written before the restart that loads it" || bad "N4 restart" "$(cat "$STUB_LOG")"
+
+# DIVE-11952: `agent restart` also starts an agent its owner stopped, and records
+# it as wanted running. The nightly update runs this setup again on every agent.
+echo "an agent its owner stopped stays stopped"
+CFG="$W/home/agent-max/.claude/channels/email/config.json"; rm -f "$CFG"
+STUB_OFF="max" SS_LINE="$SS_POSTFIX" STUB_AGENTS="max bo" EMAIL_MX_BEHIND_PORT=$GPORT run server setup --5dive-app
+[[ $RC == 0 && "$(jq -r .address "$CFG")" == "max@$D" ]] && ! grep -q '^agent \(restart\|start\) max' "$STUB_LOG" \
+  && ok "K1 setup saves a stopped agent's address and does not start it" || bad "K1 stopped" "$RC $OUT $(cat "$STUB_LOG")"
+[[ "$(grep -cx 'agent restart bo' "$STUB_LOG")" == 1 ]] \
+  && ok "K2 the running agent beside it is still restarted, once" || bad "K2 running" "$(cat "$STUB_LOG")"
+STUB_FAILED="max" run connect max --self-hosted
+[[ $RC == 0 ]] && ! grep -q '^agent restart' "$STUB_LOG" && ok "K3 a crashed agent is not started by email setup either" || bad "K3 failed" "$RC $OUT $(cat "$STUB_LOG")"
+OFF="" ON=""
+for c in "gate max send on" "allow max kim@example.com" "notices max booking.com" "cap max 7"; do
+  read -ra argv <<<"$c"
+  STUB_OFF="max" run "${argv[@]}"; [[ $RC == 0 ]] && ! grep -q '^agent restart' "$STUB_LOG" || OFF+=" [$c: $RC $OUT]"
+  run "${argv[@]}"; [[ $RC == 0 ]] && grep -qx 'agent restart max' "$STUB_LOG" || ON+=" [$c: $RC $OUT]"
+done
+[[ -z "$OFF" ]] && ok "K4 gate, allow, notices and cap do not start a stopped agent" || bad "K4 settings, stopped" "$OFF"
+[[ -z "$ON" ]] && ok "K5 the same four still restart a running one" || bad "K5 settings, running" "$ON"
+
 HAD=$(grep -c '5dive:email-address:begin' "$CLA")
 run disconnect max
 [[ "$HAD" == 1 ]] && ! grep -q '5dive:email-address' "$CLA" && grep -q 'You keep the books' "$CLA" \

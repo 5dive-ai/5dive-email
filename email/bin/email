@@ -363,6 +363,17 @@ _install_owned() {
   fi
   _install_cfg "$1" "$2"; _owner_put "$1" "$2"
 }
+
+# New settings load when the agent starts. `5dive agent restart` also starts an
+# agent its owner stopped, and records it as wanted running (DIVE-11952), so one
+# that is not running is left alone: its next start reads them.
+_reload_agent() {  # <agent> <what a failed restart leaves undone>
+  case "$("$SYSTEMCTL" is-active "5dive-agent@$1.service" 2>/dev/null)" in
+    inactive|failed|deactivating) step "$1 is stopped: the new settings load at its next start"; return 0 ;;
+  esac
+  "$FIVEDIVE_BIN" agent restart "$1" >/dev/null 2>&1 || warn "restart $1 to $2"
+}
+
 _channel_on() {  # <agent> <info json>
   local agent="$1" chans next
   # Core turns the channel on from the manifest, and adds it to the box's
@@ -374,7 +385,7 @@ _channel_on() {  # <agent> <info json>
     "$FIVEDIVE_BIN" agent config "$agent" set channels="$next" >&2 \
       || fail "$E_VALIDATION" "could not add the email channel (this server's 5dive may predate plugin channels: sudo 5dive self-update)"
   else
-    "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to load the new settings"
+    _reload_agent "$agent" "load the new settings"
   fi
 }
 
@@ -1055,7 +1066,7 @@ email_gate() {
       _owner_ahead "$agent" '.[$k] = $on' --arg k "$key" --argjson on "$on"
     else
       _cfg_set "$agent" '.[$k] = $on' --arg k "$key" --argjson on "$on"
-      "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
+      _reload_agent "$agent" "apply it"
     fi
   fi
   email_audit gate "$agent" "$which" "$v"
@@ -1093,7 +1104,7 @@ email_allow() {
   else
     _cfg_set "$agent" '.allowed = ((.allowed // []) + $l | unique)' --argjson l "$j"
   fi
-  "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
+  _reload_agent "$agent" "apply it"
   if (( rm )); then email_audit allow "$agent" "${list[@]}" --remove; else email_audit allow "$agent" "${list[@]}"; fi
   if (( rm )); then echo "Off $agent's list: ${list[*]}"; else echo "$agent now mails and hears from ${list[*]} without asking you."; fi
 }
@@ -1118,7 +1129,7 @@ email_notices() {
   if _no_email_yet "$agent"; then _owner_ahead "$agent" "$f" --argjson l "$j"
   else
     _cfg_set "$agent" "$f" --argjson l "$j"
-    "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || warn "restart $agent to apply it"
+    _reload_agent "$agent" "apply it"
   fi
   if (( rm )); then email_audit notices "$agent" "${list[@]}" --remove; echo "Notices from ${list[*]} are treated like any mail again."
   else email_audit notices "$agent" "${list[@]}"; echo "Notices from ${list[*]} reach $agent at once. $agent answers on the site, not by email."; fi
@@ -1135,7 +1146,7 @@ email_cap() {
   (( 10#$n <= now )) || _owner_only "$agent" "raise the daily mail limit"
   n=$((10#$n))
   _cfg_set "$agent" '.daily_cap = $n' --argjson n "$n"
-  "$FIVEDIVE_BIN" agent restart "$agent" >/dev/null 2>&1 || true
+  _reload_agent "$agent" "apply it"
   echo "$agent may send $n mails a day."
 }
 
